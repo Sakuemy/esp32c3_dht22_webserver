@@ -13,11 +13,15 @@
  *   GET /api/sensor/uptime       — только аптайм, сек (text/plain)
  *   Пароль (необязателен): заголовок X-API-Key или Authorization: Bearer, либо ?key=
  *
+ * Устройства (реле на GPIO) с триггерами по температуре, влажности и времени;
+ * время их включения рисуется отрезками на графике главной страницы.
+ *
  * Зависимости (Library Manager):
- *   - DHT sensor library  by Adafruit  (+ Adafruit Unified Sensor)
  *   - ESPAsyncWebServer   by me-no-dev
  *   - AsyncTCP            by me-no-dev
  *   Preferences, WiFiClientSecure, HTTPClient — встроены в ESP32 Arduino core 3.x
+ *   Библиотека DHT не нужна: датчик читается напрямую.
+ *   Схема разделов: «Huge APP» (прошивка не помещается в стандартные 1.3 МБ).
  */
 
 #include <WiFi.h>
@@ -33,6 +37,7 @@
 
 #include "secrets.h"
 #include "notify.h"
+#include "triggers.h"
 
 // TLS-рукопожатие уведомлений выполняется в loop() — стандартных 8 КБ стека может не хватить
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);
@@ -154,6 +159,8 @@ static inline unsigned long dhtReadIntervalMs() {
 #define MAX_DEVICES     16
 #define DEV_NAME_LEN    32
 
+// Хранится в NVS как есть (ключ "devN"). Размер и порядок полей менять нельзя —
+// иначе устройства, сохранённые прежней прошивкой, перестанут читаться.
 struct Device {
   char     name[DEV_NAME_LEN];
   uint8_t  pin;
@@ -161,12 +168,60 @@ struct Device {
   bool     used;    // true = слот занят
 };
 
+// Расширение устройства (ключ "exN"): цвет на графике и триггеры. Лежит отдельно от Device,
+// чтобы устройства без этой записи читались и получали цвет по умолчанию и пустой список триггеров.
+#define DEV_EXT_VER 1
+struct DeviceExt {
+  uint8_t ver;
+  uint8_t color[3];            // R, G, B линии устройства на графике
+  uint8_t nTrig;
+  uint8_t _pad;
+  Trigger trig[MAX_TRIGGERS];
+};
+
 static Device    devices[MAX_DEVICES];
+static DeviceExt devExt[MAX_DEVICES];
+static int8_t    trState[MAX_DEVICES][MAX_TRIGGERS];   // состояние условий порогового триггера (только в ОЗУ)
+static uint32_t  devOnSince[MAX_DEVICES];              // unix-время включения; 0 — выключено или время ещё не известно
 static Preferences prefs;
+
+// Preferences — один общий объект, а писать в NVS приходится и из async_tcp (веб), и из loop (триггеры, Serial).
+// Без блокировки одновременный begin() отклоняется, и сохранение молча теряется.
+static SemaphoreHandle_t prefsMutex = nullptr;
+struct PrefsGuard {
+  PrefsGuard()  { if (prefsMutex) xSemaphoreTake(prefsMutex, portMAX_DELAY); }
+  ~PrefsGuard() { if (prefsMutex) xSemaphoreGive(prefsMutex); }
+};
+
+// Цвета по умолчанию (не совпадают с оранжевой температурой и голубой влажностью)
+static const uint8_t DEV_PALETTE[][3] = {
+  {0x22,0xc5,0x5e}, {0xa8,0x55,0xf7}, {0xf4,0x3f,0x5e}, {0xea,0xb3,0x08},
+  {0x14,0xb8,0xa6}, {0xec,0x48,0x99}, {0x84,0xcc,0x16}, {0x81,0x8c,0xf8}
+};
+#define DEV_PALETTE_N 8
+
+static void devDefaultExt(int idx, DeviceExt& e) {
+  memset(&e, 0, sizeof(e));
+  e.ver = DEV_EXT_VER;
+  memcpy(e.color, DEV_PALETTE[idx % DEV_PALETTE_N], 3);
+}
 
 // Зарезервированные пины — нельзя назначать устройствам
 static bool isPinReserved(uint8_t p) {
   return p == DHT_PIN || p == LED_WIFI || p == LED_TX || p == BATTERY_PIN;
+}
+static inline bool devPinUsable(uint8_t p) { return p <= 21 && !isPinReserved(p); }
+
+// Сначала уровень, потом режим OUTPUT — иначе у включённого реле на миг появляется LOW
+static void setPinOutput(uint8_t pin, bool on) {
+  digitalWrite(pin, on ? HIGH : LOW);
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, on ? HIGH : LOW);
+}
+static void releasePin(uint8_t pin) {
+  if (!devPinUsable(pin)) return;
+  digitalWrite(pin, LOW);
+  pinMode(pin, INPUT);
 }
 
 // Допустимое сетевое имя: 1–31 символ, a-z, 0-9 и дефис, дефис не в начале/конце (RFC 1123)
@@ -182,39 +237,66 @@ static bool isValidHostName(const char* s) {
 }
 
 void loadDevices() {
+  PrefsGuard g;
   prefs.begin("devices", true);  // read-only
   for (int i = 0; i < MAX_DEVICES; i++) {
     char key[12];
+    memset(&devices[i], 0, sizeof(Device));
+    devDefaultExt(i, devExt[i]);
+    for (int k = 0; k < MAX_TRIGGERS; k++) trState[i][k] = -1;
+    devOnSince[i] = 0;
+
     snprintf(key, sizeof(key), "dev%d", i);
-    if (prefs.isKey(key)) {
-      prefs.getBytes(key, &devices[i], sizeof(Device));
-      // Восстанавливаем физическое состояние пина с валидацией его номера
-      if (devices[i].used && devices[i].pin <= 21 && !isPinReserved(devices[i].pin)) {
-        pinMode(devices[i].pin, OUTPUT);
-        digitalWrite(devices[i].pin, devices[i].state ? HIGH : LOW);
+    if (!prefs.isKey(key) || prefs.getBytesLength(key) != sizeof(Device)) continue;
+    prefs.getBytes(key, &devices[i], sizeof(Device));
+    devices[i].name[DEV_NAME_LEN - 1] = 0;
+    if (!devices[i].used) continue;
+
+    // Восстанавливаем физическое состояние пина с валидацией его номера
+    if (devPinUsable(devices[i].pin)) setPinOutput(devices[i].pin, devices[i].state);
+
+    // Цвет и триггеры; битая или отсутствующая запись — значения по умолчанию
+    snprintf(key, sizeof(key), "ex%d", i);
+    if (prefs.isKey(key) && prefs.getBytesLength(key) == sizeof(DeviceExt)) {
+      DeviceExt tmp;
+      prefs.getBytes(key, &tmp, sizeof(DeviceExt));
+      if (tmp.ver == DEV_EXT_VER) {
+        memcpy(devExt[i].color, tmp.color, 3);
+        int n = 0;
+        for (int k = 0; k < tmp.nTrig && k < MAX_TRIGGERS; k++) {
+          if (!trigValidate(tmp.trig[k])) devExt[i].trig[n++] = tmp.trig[k];
+        }
+        devExt[i].nTrig = (uint8_t)n;
       }
-    } else {
-      memset(&devices[i], 0, sizeof(Device));
-      devices[i].used = false;
     }
   }
   prefs.end();
 }
 
-void saveDevice(int idx) {
+// Записывает устройство в NVS. e == nullptr — только Device (состояние), иначе ещё и цвет с триггерами.
+// Вызывать БЕЗ удержания dataMutex: запись во флеш может занять десятки миллисекунд.
+static void persistDevice(int idx, const Device& d, const DeviceExt* e) {
   if (idx < 0 || idx >= MAX_DEVICES) return;
+  PrefsGuard g;
   prefs.begin("devices", false);  // read-write
   char key[12];
   snprintf(key, sizeof(key), "dev%d", idx);
-  prefs.putBytes(key, &devices[idx], sizeof(Device));
+  prefs.putBytes(key, &d, sizeof(Device));
+  if (e) {
+    snprintf(key, sizeof(key), "ex%d", idx);
+    prefs.putBytes(key, e, sizeof(DeviceExt));
+  }
   prefs.end();
 }
 
 void deleteDeviceFromNVS(int idx) {
   if (idx < 0 || idx >= MAX_DEVICES) return;
+  PrefsGuard g;
   prefs.begin("devices", false);
   char key[12];
   snprintf(key, sizeof(key), "dev%d", idx);
+  prefs.remove(key);
+  snprintf(key, sizeof(key), "ex%d", idx);
   prefs.remove(key);
   prefs.end();
 }
@@ -259,6 +341,7 @@ void loadSettings() {
 }
 
 void saveSettings() {
+  PrefsGuard g;
   prefs.begin("settings", false);
   prefs.putFloat("tempOffset", tempOffset);
   prefs.putBytes("adminPw",  adminPassword, strlen(adminPassword) + 1);
@@ -319,6 +402,7 @@ void loadNotifySettings() {
 }
 
 void saveNotifySettings(const NotifyConfig& c) {
+  PrefsGuard g;
   prefs.begin("notify", false);
   prefs.putBool("tempEn", c.tempEn);
   prefs.putFloat("tempMin", c.tempMin);
@@ -466,6 +550,139 @@ static void pushError(const char* err) {
     }
     MUTEX_GIVE();
   }
+}
+
+// ════════════════════════════════════════════════════════
+//  ▸ ЖУРНАЛ ВКЛЮЧЕНИЙ УСТРОЙСТВ И ТРИГГЕРЫ
+//    Журнал хранится в ОЗУ (как и история графика) и сбрасывается при перезагрузке.
+//    В кольцо попадают только ЗАКРЫТЫЕ отрезки «устройство было включено»; текущий
+//    (ещё идущий) отрезок описывается devOnSince[] — его нельзя вытеснить из кольца.
+//    Всё ниже, что названо *_locked, вызывается под dataMutex.
+// ════════════════════════════════════════════════════════
+#define TIME_VALID_MIN  1704067200UL   // 2024-01-01: всё, что раньше, считаем «время не синхронизировано»
+#define ACT_MAX         384
+
+struct ActSeg { uint32_t start; uint32_t end; uint8_t dev; };
+static ActSeg actLog[ACT_MAX];
+static int    actHead  = 0;
+static int    actCount = 0;
+
+// Текущее unix-время или 0, если NTP ещё не синхронизирован
+static inline uint32_t nowUnix() {
+  time_t t; time(&t);
+  return t >= (time_t)TIME_VALID_MIN ? (uint32_t)t : 0;
+}
+
+static void actPush_locked(uint8_t dev, uint32_t start, uint32_t end) {
+  if (end <= start) return;                 // нулевой отрезок или скачок времени назад
+  actLog[actHead].start = start;
+  actLog[actHead].end   = end;
+  actLog[actHead].dev   = dev;
+  actHead = (actHead + 1) % ACT_MAX;
+  if (actCount < ACT_MAX) actCount++;
+}
+
+// Единственное место, где меняется состояние устройства (веб, триггеры, удаление):
+// состояние + пин + журнал. true — состояние действительно изменилось.
+static bool devApplyState_locked(int i, bool on) {
+  Device& d = devices[i];
+  if (!d.used || d.state == on) return false;
+  d.state = on;
+  if (devPinUsable(d.pin)) digitalWrite(d.pin, on ? HIGH : LOW);
+  const uint32_t t = nowUnix();
+  if (on) {
+    devOnSince[i] = t;                      // 0 — время ещё не синхронизировано, отметим позже (devStampOnSince)
+  } else {
+    if (devOnSince[i]) actPush_locked((uint8_t)i, devOnSince[i], t);
+    devOnSince[i] = 0;
+  }
+  return true;
+}
+
+// После первой синхронизации времени: включённым до неё устройствам ставим начало отрезка
+static void devStampOnSince() {
+  if (MUTEX_TAKE() != pdTRUE) return;
+  const uint32_t t = nowUnix();
+  if (t) for (int i = 0; i < MAX_DEVICES; i++) {
+    if (devices[i].used && devices[i].state && devOnSince[i] == 0) devOnSince[i] = t;
+  }
+  MUTEX_GIVE();
+}
+
+// Результат прохода движка: что поменялось (чтобы сохранить в NVS и записать в Serial уже без мьютекса)
+struct DevChange { Device snap; uint8_t idx; const char* why; };
+
+static void flushDevChanges(const DevChange* ch, int n) {
+  for (int k = 0; k < n; k++) {
+    Serial.printf("[Device] «%s» (GPIO%u): %s — %s\n", ch[k].snap.name, ch[k].snap.pin,
+                  ch[k].snap.state ? "ВКЛ" : "ВЫКЛ", ch[k].why);
+    persistDevice(ch[k].idx, ch[k].snap, nullptr);
+  }
+}
+
+// Вызывается после каждого успешного чтения датчика (t — уже с коррекцией, °C; h — %)
+static void runSensorTriggers(float t, float h) {
+  const int tt = (int)lroundf(t * 10.0f), ht = (int)lroundf(h * 10.0f);
+  DevChange ch[MAX_DEVICES];
+  int nCh = 0;
+  if (MUTEX_TAKE() != pdTRUE) return;       // следующий замер через ≤50 с
+  for (int i = 0; i < MAX_DEVICES; i++) {
+    if (!devices[i].used) continue;
+    const DeviceExt& e = devExt[i];
+    bool changed = false;
+    const char* why = "";
+    for (int k = 0; k < e.nTrig; k++) {
+      const Trigger& tr = e.trig[k];
+      if (tr.kind != TRG_TEMP && tr.kind != TRG_HUM) continue;
+      const int8_t prev = trState[i][k];
+      const int8_t cur  = trigEvalThreshold(tr, tr.kind == TRG_TEMP ? tt : ht, prev);
+      trState[i][k] = cur;
+      if (cur == 1 && prev != 1 && devApplyState_locked(i, tr.action != 0)) {
+        changed = true;
+        why = (tr.kind == TRG_TEMP) ? "триггер по температуре" : "триггер по влажности";
+      }
+    }
+    if (changed) { ch[nCh].snap = devices[i]; ch[nCh].idx = (uint8_t)i; ch[nCh].why = why; nCh++; }
+  }
+  MUTEX_GIVE();
+  flushDevChanges(ch, nCh);
+}
+
+// Раз в секунду из loop(): срабатывание триггеров по времени. Часы устройства — по часовому поясу GMT_OFFSET_SEC.
+// Если цикл «подвис» (повтор чтения датчика, TLS), пропущенные минуты (до 5) догоняются;
+// при скачке времени (первая синхронизация NTP, большая поправка) старые минуты не воспроизводятся.
+static void runTimeTriggers() {
+  static uint32_t lastMin = 0;              // последняя обработанная минута (unix / 60)
+  const uint32_t nowT = nowUnix();
+  if (!nowT) return;
+  const uint32_t m = nowT / 60;
+  if (lastMin == 0 || m < lastMin || m - lastMin > 5) lastMin = m - 1;
+  if (m == lastMin) return;
+
+  DevChange ch[MAX_DEVICES];
+  bool changed[MAX_DEVICES] = {false};
+  int nCh = 0;
+  if (MUTEX_TAKE() != pdTRUE) return;       // lastMin не сдвигаем — повторим на следующем проходе
+  for (uint32_t mm = lastMin + 1; mm <= m; mm++) {
+    const time_t tt = (time_t)mm * 60;
+    struct tm lt;
+    localtime_r(&tt, &lt);
+    const int minuteOfDay = lt.tm_hour * 60 + lt.tm_min;
+    for (int i = 0; i < MAX_DEVICES; i++) {
+      if (!devices[i].used) continue;
+      const DeviceExt& e = devExt[i];
+      for (int k = 0; k < e.nTrig; k++) {
+        if (trigTimeDue(e.trig[k], minuteOfDay, lt.tm_wday) && devApplyState_locked(i, e.trig[k].action != 0))
+          changed[i] = true;
+      }
+    }
+  }
+  for (int i = 0; i < MAX_DEVICES; i++) {
+    if (changed[i]) { ch[nCh].snap = devices[i]; ch[nCh].idx = (uint8_t)i; ch[nCh].why = "триггер по времени"; nCh++; }
+  }
+  MUTEX_GIVE();
+  lastMin = m;
+  flushDevChanges(ch, nCh);
 }
 
 // ════════════════════════════════════════════════════════
@@ -619,7 +836,9 @@ static float getBatteryVoltage() {
 //  ▸ JSON /api/data  (статический буфер — нет heap alloc)
 // ════════════════════════════════════════════════════════
 // Размер с запасом под худший случай: шапка + очередь ошибок (с экранированием) + 14 байт на точку графика
-#define JSON_BUF_SIZE (1024 + MAX_QUEUED_ERRORS * (ERROR_MSG_LEN * 2 + 4) + HISTORY_MAX_POINTS * 14)
+// + отрезки устройств (по 24 байта: два 10-значных времени со скобками и запятой) + заголовки устройств
+#define JSON_BUF_SIZE (1024 + MAX_QUEUED_ERRORS * (ERROR_MSG_LEN * 2 + 4) + HISTORY_MAX_POINTS * 14 \
+                       + (ACT_MAX + MAX_DEVICES) * 24 + MAX_DEVICES * (DEV_NAME_LEN * 6 + 80))
 static char jsonBuf[JSON_BUF_SIZE];
 
 // Безопасный макрос для добавления в буфер JSON без риска переполнения
@@ -641,15 +860,16 @@ static void appendTenths(char*& p, char* end, float v) {
 
 // Всё, что обновляется на главной странице, отдаётся одним запросом:
 // показания, батарея, ОЗУ, аптайм, подпись платы, очередь ошибок и график.
+// nullptr — не удалось взять мьютекс (вызывающий отвечает 503: страница повторит запрос, а не сочтёт ответ данными)
 static const char* buildApiJson() {
+  struct DevView { char name[DEV_NAME_LEN]; uint8_t color[3]; uint32_t since; bool used; };
   static char localErrors[MAX_QUEUED_ERRORS][ERROR_MSG_LEN];
   static HistPoint snap[HISTORY_MAX_POINTS];   // снимок последних histPoints точек (старые → новые)
+  static ActSeg    segSnap[ACT_MAX];           // снимок журнала включений (старые → новые)
+  static DevView   devSnap[MAX_DEVICES];
   int localErrorCount = 0;
 
-  if (MUTEX_TAKE() != pdTRUE) {
-    strncpy(jsonBuf, "{\"error\":\"busy\"}", JSON_BUF_SIZE);
-    return jsonBuf;
-  }
+  if (MUTEX_TAKE() != pdTRUE) return nullptr;
   float lt = curTemp, lh = curHum;
   float vBatSnap = filteredBatVolts;  // снимок под мьютексом — защита от гонки с loop()
 
@@ -667,6 +887,18 @@ static const char* buildApiJson() {
   uint32_t step = histPeriodSec;
   int start = (historyHead - nPts + HISTORY_MAX_POINTS) % HISTORY_MAX_POINTS;
   for (int i = 0; i < nPts; i++) snap[i] = history[(start + i) % HISTORY_MAX_POINTS];
+
+  // Снимок журнала включений и устройств (для отрезков на графике)
+  const int nSeg = actCount;
+  const int segStart = (actHead - actCount + ACT_MAX) % ACT_MAX;
+  for (int i = 0; i < nSeg; i++) segSnap[i] = actLog[(segStart + i) % ACT_MAX];
+  for (int i = 0; i < MAX_DEVICES; i++) {
+    devSnap[i].used = devices[i].used;
+    if (!devices[i].used) continue;
+    memcpy(devSnap[i].name, devices[i].name, DEV_NAME_LEN);
+    memcpy(devSnap[i].color, devExt[i].color, 3);
+    devSnap[i].since = devOnSince[i];
+  }
 
   // Копируем и очищаем очередь ошибок
   localErrorCount = errorQueueCount;
@@ -693,7 +925,7 @@ static const char* buildApiJson() {
   jsonEscape(lbl, sizeof(lbl), siteLabel);
 
   char* p = jsonBuf, *end = jsonBuf + JSON_BUF_SIZE - 1;
-  unsigned long uptime = millis() / 1000;
+  unsigned long uptime = (unsigned long)(esp_timer_get_time() / 1000000LL);   // 64-битный счётчик: millis() обнуляется через 49 суток
   APPEND_JSON("{\"unixSec\":%lu,\"uptime\":%lu,\"batVolts\":%.2f,\"batLevel\":%d,\"dhtError\":%s,\"wifiRecon\":%d,\"mutexTO\":%lu,"
               "\"heapFree\":%lu,\"heapTotal\":%lu,\"label\":\"%s\",\"errors\":[",
               (unsigned long)nowT, uptime, vBat, batLvl,
@@ -731,6 +963,41 @@ static const char* buildApiJson() {
     if (i && p < end) *p++ = ',';
     appendTenths(p, end, snap[i].hum);
   }
+
+  // Отрезки «устройство включено»: devs[{id,name,color,seg:[[начало,конец],...]}], конец 0 — включено до сих пор.
+  // Берём только устройства, у которых есть отрезок в видимом окне графика; их линии страница рисует
+  // каждую в своей строке, поэтому отрезки разных устройств не пересекаются.
+  APPEND_JSON("],\"devs\":[");
+  if (nPts >= 2) {
+    const uint32_t windowStart = snap[nPts - 1].ts - (uint32_t)(nPts - 1) * step;   // время самой старой точки, как её восстановит страница
+    bool firstDev = true;
+    for (int d = 0; d < MAX_DEVICES; d++) {
+      if (!devSnap[d].used) continue;
+      char nm[DEV_NAME_LEN * 6 + 8];
+      jsonEscape(nm, sizeof(nm), devSnap[d].name);
+      int emitted = 0;
+      for (int sIdx = 0; sIdx <= nSeg; sIdx++) {
+        uint32_t a, b;
+        if (sIdx < nSeg) {
+          if (segSnap[sIdx].dev != d) continue;
+          a = segSnap[sIdx].start; b = segSnap[sIdx].end;
+          if (b <= windowStart) continue;           // закончился до начала графика
+        } else {
+          if (!devSnap[d].since) continue;          // сейчас выключено (или время неизвестно)
+          a = devSnap[d].since; b = 0;
+        }
+        if (a > (uint32_t)nowT) continue;           // защита от скачка часов назад
+        if (!emitted) {
+          APPEND_JSON("%s{\"id\":%d,\"name\":\"%s\",\"color\":\"#%02x%02x%02x\",\"seg\":[",
+                      firstDev ? "" : ",", d, nm, devSnap[d].color[0], devSnap[d].color[1], devSnap[d].color[2]);
+          firstDev = false;
+        }
+        APPEND_JSON("%s[%lu,%lu]", emitted ? "," : "", (unsigned long)a, (unsigned long)b);
+        emitted++;
+      }
+      if (emitted) APPEND_JSON("]}");
+    }
+  }
   APPEND_JSON("]}}");
   *p = 0;
   return jsonBuf;
@@ -738,40 +1005,52 @@ static const char* buildApiJson() {
 
 // ════════════════════════════════════════════════════════
 //  ▸ JSON /api/devices
+//    {"time":"HH:MM","tz":<сек>,"maxTrig":8,"devices":[{id,name,pin,state,color,trg:[{k,a,c,v,d}]}]}
+//    k — тип (1 темп., 2 влажн., 3 время), a — действие (1 вкл), c — сравнение (1 «>=»),
+//    v — порог в десятых долях или минута суток, d — маска дней недели (бит 0 = воскресенье)
 // ════════════════════════════════════════════════════════
-#define DEV_JSON_SIZE 2048
+#define DEV_JSON_SIZE (160 + MAX_DEVICES * (DEV_NAME_LEN * 6 + 96 + MAX_TRIGGERS * 44))
 static char devJsonBuf[DEV_JSON_SIZE];
 
+// nullptr — не удалось взять мьютекс (отвечаем 503, страница оставит прежний список)
 static const char* buildDevicesJson() {
-  // Снимок devices[] под мьютексом — защита от гонки с async_tcp задачей
-  static Device snapDevices[MAX_DEVICES];
-  if (MUTEX_TAKE() == pdTRUE) {
-    memcpy(snapDevices, devices, sizeof(devices));
-    MUTEX_GIVE();
-  } else {
-    strncpy(devJsonBuf, "[]", DEV_JSON_SIZE);
-    return devJsonBuf;
+  // Снимок под мьютексом — защита от гонки с триггерами (loop) и другими запросами
+  static Device    snapDev[MAX_DEVICES];
+  static DeviceExt snapExt[MAX_DEVICES];
+  if (MUTEX_TAKE() != pdTRUE) return nullptr;
+  memcpy(snapDev, devices, sizeof(devices));
+  memcpy(snapExt, devExt, sizeof(devExt));
+  MUTEX_GIVE();
+
+  char hhmm[8] = "";
+  const uint32_t t = nowUnix();
+  if (t) {
+    const time_t tt = (time_t)t;
+    struct tm lt;
+    localtime_r(&tt, &lt);
+    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", lt.tm_hour, lt.tm_min);
   }
 
   char* p = devJsonBuf, *end = devJsonBuf + DEV_JSON_SIZE - 1;
-  APPEND_JSON("[");
+  APPEND_JSON("{\"time\":\"%s\",\"tz\":%ld,\"maxTrig\":%d,\"devices\":[", hhmm, (long)(GMT_OFFSET_SEC + DAYLIGHT_OFFSET_SEC), MAX_TRIGGERS);
   bool first = true;
   for (int i = 0; i < MAX_DEVICES; i++) {
-    if (!snapDevices[i].used) continue;
-    // Экранируем имя: заменяем " на \"
-    char safeName[DEV_NAME_LEN * 2];
-    int si = 0;
-    for (int k = 0; snapDevices[i].name[k] && si < (int)sizeof(safeName)-2; k++) {
-      if (snapDevices[i].name[k] == '"') safeName[si++] = '\\';
-      safeName[si++] = snapDevices[i].name[k];
+    if (!snapDev[i].used) continue;
+    char safeName[DEV_NAME_LEN * 6 + 8];
+    jsonEscape(safeName, sizeof(safeName), snapDev[i].name);
+    const DeviceExt& e = snapExt[i];
+    APPEND_JSON("%s{\"id\":%d,\"name\":\"%s\",\"pin\":%d,\"state\":%s,\"color\":\"#%02x%02x%02x\",\"trg\":[",
+                first ? "" : ",", i, safeName, snapDev[i].pin, snapDev[i].state ? "true" : "false",
+                e.color[0], e.color[1], e.color[2]);
+    for (int k = 0; k < e.nTrig && k < MAX_TRIGGERS; k++) {
+      APPEND_JSON("%s{\"k\":%d,\"a\":%d,\"c\":%d,\"v\":%d,\"d\":%d}", k ? "," : "",
+                  e.trig[k].kind, e.trig[k].action, e.trig[k].cmp, e.trig[k].value, e.trig[k].days);
     }
-    safeName[si] = 0;
-    APPEND_JSON("%s{\"id\":%d,\"name\":\"%s\",\"pin\":%d,\"state\":%s}",
-                first ? "" : ",", i, safeName, snapDevices[i].pin,
-                snapDevices[i].state ? "true" : "false");
+    APPEND_JSON("]}");
     first = false;
   }
-  APPEND_JSON("]");
+  APPEND_JSON("]}");
+  *p = 0;
   return devJsonBuf;
 }
 
@@ -1047,6 +1326,15 @@ static void apiSensorHandler(AsyncWebServerRequest* req, char what) {
 // ════════════════════════════════════════════════════════
 #include "web_pages.h"
 
+// "rrggbb" → три байта; false, если это не ровно 6 шестнадцатеричных цифр
+static bool parseHexColor(const char* s, uint8_t out[3]) {
+  if (strlen(s) != 6) return false;
+  for (int i = 0; i < 6; i++) if (!isxdigit((unsigned char)s[i])) return false;
+  const unsigned long v = strtoul(s, nullptr, 16);
+  out[0] = (v >> 16) & 0xFF; out[1] = (v >> 8) & 0xFF; out[2] = v & 0xFF;
+  return true;
+}
+
 // ════════════════════════════════════════════════════════
 //  ▸ setup
 // ════════════════════════════════════════════════════════
@@ -1063,6 +1351,8 @@ void setup() {
 
   dataMutex = xSemaphoreCreateMutex();
   configASSERT(dataMutex);
+  prefsMutex = xSemaphoreCreateMutex();
+  configASSERT(prefsMutex);
 
   pinMode(DHT_PIN, INPUT_PULLUP);
   initHistory();
@@ -1108,7 +1398,9 @@ void setup() {
   // Всё обновляемое на главной (показания, батарея, ОЗУ, аптайм, подпись платы, график) — одним запросом
   server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest* req) {
     blinkTx();
-    req->send(200, "application/json", buildApiJson());
+    const char* j = buildApiJson();
+    if (!j) { req->send(503, "application/json", "{\"error\":\"busy\"}"); return; }
+    req->send(200, "application/json", j);
   });
 
   // Внешний API. Подпути регистрируются раньше /api/sensor: маршруты сопоставляются по префиксу.
@@ -1132,8 +1424,8 @@ void setup() {
       if (pw == adminPassword) {
         generateToken();
         AsyncWebServerResponse* resp = req->beginResponse(200, "application/json", "{\"ok\":true}");
-        char cookie[80];
-        snprintf(cookie, sizeof(cookie), "esp_sess=%s; Path=/; HttpOnly", sessionToken);
+        char cookie[112];
+        snprintf(cookie, sizeof(cookie), "esp_sess=%s; Path=/; HttpOnly; SameSite=Strict", sessionToken);
         resp->addHeader("Set-Cookie", cookie);
         req->send(resp);
         return;
@@ -1159,71 +1451,121 @@ void setup() {
     req->send_P(200, "text/html; charset=utf-8", HTML_ADMIN);
   });
 
-  // GET /api/devices — список устройств (только авторизованным)
+  // GET /api/devices — список устройств с цветом и триггерами (только авторизованным)
   server.on("/api/devices", HTTP_GET, [](AsyncWebServerRequest* req) {
     blinkTx();
     if (!isAuthorized(req)) { req->send(403, "application/json", "{\"error\":\"forbidden\"}"); return; }
-    req->send(200, "application/json", buildDevicesJson());
+    const char* j = buildDevicesJson();
+    if (!j) { req->send(503, "application/json", "{\"error\":\"busy\"}"); return; }
+    req->send(200, "application/json", j);
   });
 
-  // POST /api/device/save — добавить или изменить
+  // POST /api/device/save — добавить (id = -1 или не передан) или изменить устройство.
+  // Параметры: name, pin, color (rrggbb), trg (список триггеров, см. trigParseList), state (только при создании).
+  // color и trg необязательны: не переданные остаются как были (у нового — цвет из палитры, без триггеров).
   server.on("/api/device/save", HTTP_POST, [](AsyncWebServerRequest* req) {
     blinkTx();
     if (!isAuthorized(req)) { req->send(403, "application/json", "{\"error\":\"forbidden\"}"); return; }
 
-    if (!req->hasParam("name",true) || !req->hasParam("pin",true) || !req->hasParam("state",true)) {
-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"missing params\"}");
-      return;
+    auto fail = [req](const char* msg) {
+      char esc[256], buf[300];
+      jsonEscape(esc, sizeof(esc), msg);
+      snprintf(buf, sizeof(buf), "{\"ok\":false,\"err\":\"%s\"}", esc);
+      req->send(200, "application/json", buf);
+    };
+
+    if (!req->hasParam("name", true) || !req->hasParam("pin", true)) { fail("missing params"); return; }
+    const int id = req->hasParam("id", true) ? req->getParam("id", true)->value().toInt() : -1;
+    String nameStr = req->getParam("name", true)->value();
+    nameStr.trim();
+    const int pin = req->getParam("pin", true)->value().toInt();
+
+    // Валидация. Длина названия — в байтах (буфер 32 байта, русская буква занимает 2)
+    if (nameStr.length() == 0 || nameStr.length() > DEV_NAME_LEN - 1) {
+      fail("Название: от 1 до 31 байта (русская буква занимает 2 байта)"); return;
+    }
+    if (pin < 0 || pin > 21) { fail("GPIO должен быть от 0 до 21"); return; }
+    if (isPinReserved((uint8_t)pin)) { fail("Этот GPIO занят под датчик, светодиоды или батарею"); return; }
+
+    uint8_t color[3] = {0, 0, 0};
+    const bool haveColor = req->hasParam("color", true);
+    if (haveColor) {
+      String c = req->getParam("color", true)->value();
+      c.trim();
+      if (c.startsWith("#")) c.remove(0, 1);
+      if (!parseHexColor(c.c_str(), color)) { fail("Цвет: формат #rrggbb"); return; }
     }
 
-    int    id    = req->hasParam("id",true) ? req->getParam("id",true)->value().toInt() : -1;
-    const String& nameStr = req->getParam("name",true)->value();
-    int    pin   = req->getParam("pin",true)->value().toInt();
-    bool   state = req->getParam("state",true)->value().toInt() != 0;
+    Trigger newTrig[MAX_TRIGGERS];
+    int nNew = 0;
+    const bool haveTrg = req->hasParam("trg", true);
+    if (haveTrg) {
+      const char* err = trigParseList(req->getParam("trg", true)->value().c_str(), newTrig, nNew);
+      if (err) { fail(err); return; }
+    }
+    const bool wantOn = req->hasParam("state", true) && req->getParam("state", true)->value().toInt() != 0;
 
-    // Валидация
-    if (nameStr.length() == 0 || nameStr.length() > 31) {
-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"invalid name\"}"); return;
-    }
-    if (pin < 0 || pin > 21) {
-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"invalid pin\"}"); return;
-    }
-    if (isPinReserved((uint8_t)pin)) {
-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"pin reserved\"}"); return;
-    }
-
-    // Ищем слот: если id=-1 — новый, иначе редактируем
+    if (MUTEX_TAKE() != pdTRUE) { fail("Устройство занято, повторите попытку"); return; }
+    const bool isNew = (id < 0);
     int slot = -1;
-    if (id >= 0 && id < MAX_DEVICES && devices[id].used) {
-      slot = id;
+    char errBuf[96] = "";
+    if (isNew) {
+      for (int i = 0; i < MAX_DEVICES; i++) if (!devices[i].used) { slot = i; break; }
+      if (slot < 0) snprintf(errBuf, sizeof(errBuf), "Достигнут предел: %d устройств", MAX_DEVICES);
+    } else if (id >= MAX_DEVICES || !devices[id].used) {
+      snprintf(errBuf, sizeof(errBuf), "Устройство не найдено (возможно, оно уже удалено)");
     } else {
-      // Найти первый свободный слот
-      for (int i = 0; i < MAX_DEVICES; i++) {
-        if (!devices[i].used) { slot = i; break; }
+      slot = id;
+    }
+    // Один GPIO — одно устройство: иначе два реле дрались бы за один пин
+    if (!errBuf[0]) {
+      for (int j = 0; j < MAX_DEVICES; j++) {
+        if (j != slot && devices[j].used && devices[j].pin == (uint8_t)pin) {
+          snprintf(errBuf, sizeof(errBuf), "GPIO %d уже используется устройством «%s»", pin, devices[j].name);
+          break;
+        }
       }
     }
-    if (slot < 0) {
-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"no slots\"}"); return;
-    }
+    if (errBuf[0]) { MUTEX_GIVE(); fail(errBuf); return; }
 
-    // Если пин изменился — обнуляем старый
-    if (devices[slot].used && devices[slot].pin != (uint8_t)pin) {
-      if (!isPinReserved(devices[slot].pin)) {
-        pinMode(devices[slot].pin, INPUT);
+    Device& d = devices[slot];
+    if (isNew) {
+      memset(&d, 0, sizeof(d));
+      devDefaultExt(slot, devExt[slot]);
+      for (int k = 0; k < MAX_TRIGGERS; k++) trState[slot][k] = -1;
+      devOnSince[slot] = 0;
+      d.used = true;                         // state = false: включим ниже через общий путь, чтобы попало в журнал
+    } else if (d.pin != (uint8_t)pin) {
+      releasePin(d.pin);                     // старый пин отпускаем (в LOW, затем вход)
+    }
+    strncpy(d.name, nameStr.c_str(), DEV_NAME_LEN - 1);
+    d.name[DEV_NAME_LEN - 1] = 0;
+    d.pin = (uint8_t)pin;
+    setPinOutput(d.pin, d.state);
+    if (isNew && wantOn) devApplyState_locked(slot, true);
+
+    if (haveColor) memcpy(devExt[slot].color, color, 3);
+    if (haveTrg) {
+      // Память «условие уже выполнено» сохраняем только у неизменившихся триггеров: переименование
+      // или смена цвета не должны заново запускать триггер и перебивать ручное переключение.
+      DeviceExt& e = devExt[slot];
+      int8_t keep[MAX_TRIGGERS];
+      for (int k = 0; k < MAX_TRIGGERS; k++) {
+        keep[k] = (k < nNew && k < e.nTrig && memcmp(&e.trig[k], &newTrig[k], sizeof(Trigger)) == 0) ? trState[slot][k] : (int8_t)-1;
       }
+      memset(e.trig, 0, sizeof(e.trig));
+      for (int k = 0; k < nNew; k++) e.trig[k] = newTrig[k];
+      e.nTrig = (uint8_t)nNew;
+      for (int k = 0; k < MAX_TRIGGERS; k++) trState[slot][k] = keep[k];
     }
+    const Device    dSave = d;
+    const DeviceExt eSave = devExt[slot];
+    MUTEX_GIVE();
+    persistDevice(slot, dSave, &eSave);
 
-    strncpy(devices[slot].name, nameStr.c_str(), DEV_NAME_LEN - 1);
-    devices[slot].name[DEV_NAME_LEN - 1] = 0;
-    devices[slot].pin   = (uint8_t)pin;
-    devices[slot].state = state;
-    devices[slot].used  = true;
-
-    pinMode(pin, OUTPUT);
-    digitalWrite(pin, state ? HIGH : LOW);
-    saveDevice(slot);
-
-    req->send(200, "application/json", "{\"ok\":true}");
+    char ok[40];
+    snprintf(ok, sizeof(ok), "{\"ok\":true,\"id\":%d}", slot);
+    req->send(200, "application/json", ok);
   });
 
   // POST /api/device/delete
@@ -1232,17 +1574,19 @@ void setup() {
     if (!isAuthorized(req)) { req->send(403, "application/json", "{\"error\":\"forbidden\"}"); return; }
     if (!req->hasParam("id", true)) { req->send(200, "application/json", "{\"ok\":false}"); return; }
 
-    int id = req->getParam("id", true)->value().toInt();
+    const int id = req->getParam("id", true)->value().toInt();
+    if (MUTEX_TAKE() != pdTRUE) { req->send(200, "application/json", "{\"ok\":false,\"err\":\"Устройство занято, повторите попытку\"}"); return; }
     if (id < 0 || id >= MAX_DEVICES || !devices[id].used) {
+      MUTEX_GIVE();
       req->send(200, "application/json", "{\"ok\":false,\"err\":\"not found\"}"); return;
     }
-    // Гасим пин перед удалением
-    if (!isPinReserved(devices[id].pin)) {
-      digitalWrite(devices[id].pin, LOW);
-      pinMode(devices[id].pin, INPUT);
-    }
+    devApplyState_locked(id, false);         // гасит пин и закрывает отрезок на графике
+    releasePin(devices[id].pin);
     memset(&devices[id], 0, sizeof(Device));
-    devices[id].used = false;
+    devDefaultExt(id, devExt[id]);
+    for (int k = 0; k < MAX_TRIGGERS; k++) trState[id][k] = -1;
+    devOnSince[id] = 0;
+    MUTEX_GIVE();
     deleteDeviceFromNVS(id);
     req->send(200, "application/json", "{\"ok\":true}");
   });
@@ -1607,15 +1951,16 @@ void setup() {
     if (!isAuthorized(req)) { req->send(403, "application/json", "{\"error\":\"forbidden\"}"); return; }
     if (!req->hasParam("id", true)) { req->send(200, "application/json", "{\"ok\":false}"); return; }
 
-    int id = req->getParam("id", true)->value().toInt();
+    const int id = req->getParam("id", true)->value().toInt();
+    if (MUTEX_TAKE() != pdTRUE) { req->send(200, "application/json", "{\"ok\":false,\"err\":\"Устройство занято, повторите попытку\"}"); return; }
     if (id < 0 || id >= MAX_DEVICES || !devices[id].used) {
+      MUTEX_GIVE();
       req->send(200, "application/json", "{\"ok\":false,\"err\":\"not found\"}"); return;
     }
-    devices[id].state = !devices[id].state;
-    if (!isPinReserved(devices[id].pin)) {
-      digitalWrite(devices[id].pin, devices[id].state ? HIGH : LOW);
-    }
-    saveDevice(id);
+    devApplyState_locked(id, !devices[id].state);   // триггеры при этом не трогаем: ручное переключение действует до следующего срабатывания
+    const Device dSave = devices[id];
+    MUTEX_GIVE();
+    persistDevice(id, dSave, nullptr);
     req->send(200, "application/json", "{\"ok\":true}");
   });
 
@@ -1756,6 +2101,7 @@ void loop() {
         addSampleToSlot(t, h);
         MUTEX_GIVE();
       }
+      runSensorTriggers(t, h);   // реле реагируют сразу, до (блокирующей) отправки уведомлений
       checkAlerts(t, h);
     } else {
       lastDhtReadFailed = true;
@@ -1782,12 +2128,20 @@ void loop() {
     if (t > 1704067200UL) {
       ntpSynced = true; lastSlotOpen = now;
       if (MUTEX_TAKE() == pdTRUE) { openNewSlot(t); MUTEX_GIVE(); }
+      devStampOnSince();   // устройствам, включённым до синхронизации времени, ставим начало отрезка
       Serial.println("[History] Первое окно открыто.");
     }
   } else if (now - lastSlotOpen >= slotMs) {
     lastSlotOpen += slotMs;
     time_t t; time(&t);
     if (MUTEX_TAKE() == pdTRUE) { closeCurrentSlot(); openNewSlot(t); MUTEX_GIVE(); }
+  }
+
+  // 3a. Триггеры устройств по времени суток — проверка раз в секунду
+  static unsigned long lastTimeTrig = 0;
+  if (now - lastTimeTrig >= 1000) {
+    lastTimeTrig = now;
+    runTimeTriggers();
   }
 
   // 4. Опрос батареи раз в 60 сек

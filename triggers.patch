@@ -1,0 +1,1712 @@
+diff --git a/README.md b/README.md
+index 502561c..fdf13e3 100644
+--- a/README.md
++++ b/README.md
+@@ -9,6 +9,7 @@
+ - [Установка](#установка)
+ - [Первый запуск](#первый-запуск)
+ - [Веб-интерфейс](#веб-интерфейс)
++- [Устройства и триггеры](#устройства-и-триггеры)
+ - [HTTP API](#http-api)
+ - [Уведомления](#уведомления)
+ - [Настройка через Serial](#настройка-через-serial)
+@@ -22,6 +23,7 @@
+ 
+ - Показания DHT22 (температура, влажность) на главной странице и график с настраиваемой историей.
+ - Личный кабинет с паролем: управление устройствами на GPIO и все настройки.
++- Автоматика для реле: триггеры включения и выключения по температуре, влажности и времени суток; время работы каждого устройства рисуется отрезком на графике.
+ - Уведомления в Telegram и по e-mail при выходе температуры или влажности за границы.
+ - HTTP API (температура, влажность, аптайм) — включается и защищается паролем в кабинете.
+ - Статический IP или DHCP, доступ по имени `http://<имя>.local` (mDNS).
+@@ -39,7 +41,9 @@
+ | Светодиод TX | 13 | коротко вспыхивает при HTTP-запросе |
+ | Батарея (АЦП) | 2 | через резисторный делитель |
+ 
+-Пины 5, 12, 13 и 2 зарезервированы — их нельзя назначить устройствам в кабинете. Остальные GPIO (0–21) можно использовать для управляемых устройств.
++Пины 5, 12, 13 и 2 зарезервированы — их нельзя назначить устройствам в кабинете. Остальные GPIO (0–21) можно использовать для управляемых устройств, один GPIO — одному устройству.
++
++> Выбирайте GPIO с учётом своей платы: на ESP32-C3 GPIO18/19 — это USB (занять их значит потерять USB-консоль и прошивку по кабелю), GPIO20/21 — UART0, а GPIO11–17 на многих модулях подключены к флеш-памяти. Реле считается включённым при уровне `HIGH`; для модулей с инверсной логикой (включаются по `LOW`) состояние «Вкл» будет соответствовать выключенной нагрузке.
+ 
+ Делитель батареи по умолчанию: R1 = 230 кОм (верхний), R2 = 1033 кОм (нижний). Значения, границы заряда (4.2 В / 3.0 В) и калибровочный коэффициент меняются в кабинете.
+ 
+@@ -60,7 +64,8 @@
+    ```
+ 
+    Эти значения используются, пока WiFi не настроен через кабинет или Serial; после этого действуют сохранённые в NVS.
+-4. Выберите плату ESP32-C3, при необходимости поправьте часовой пояс (`GMT_OFFSET_SEC`, по умолчанию UTC+3) и загрузите скетч.
++4. Выберите плату ESP32-C3 и схему разделов **Huge APP** (*Tools → Partition Scheme*): прошивка не помещается в стандартный раздел приложения (~1.3 МБ).
++5. При необходимости поправьте часовой пояс (`GMT_OFFSET_SEC`, по умолчанию UTC+3) — по нему же срабатывают триггеры по времени — и загрузите скетч.
+ 
+ ## Первый запуск
+ 
+@@ -72,13 +77,13 @@
+ 
+ ### Главная страница
+ 
+-Температура и влажность, график, уровень заряда батареи, свободная память, часы, аптайм и статус связи (Online/Offline). Данные обновляются автоматически; если датчик не отвечал дольше минуты, показания не выводятся.
++Температура и влажность, график, уровень заряда батареи, свободная память, часы, аптайм и статус связи (Online/Offline). Данные обновляются автоматически; если датчик не отвечал дольше минуты, показания не выводятся. Под графиком температуры и влажности — дорожки устройств (см. ниже).
+ 
+ ### Личный кабинет
+ 
+ Вход по паролю администратора, одна активная сессия (повторный вход или выход сбрасывает предыдущую).
+ 
+-**Вкладка «Устройства»** — до 16 устройств на GPIO: название, пин, состояние Вкл/Выкл. Состояние сохраняется и восстанавливается после перезагрузки.
++**Вкладка «Устройства»** — до 16 устройств на GPIO: название, пин, цвет линии на графике, состояние Вкл/Выкл и до 8 триггеров на каждое. Состояние, цвет и триггеры сохраняются и восстанавливаются после перезагрузки. Подробнее — в разделе [Устройства и триггеры](#устройства-и-триггеры). Список обновляется сам (раз в 5 с), поэтому срабатывания триггеров видны без перезагрузки страницы.
+ 
+ **Вкладка «Настройки»:**
+ 
+@@ -97,6 +102,44 @@
+ 
+ Раздел «Wi-Fi сеть» сохраняется отдельной кнопкой и сразу переподключает устройство. Если ввести неверные данные, устройство станет недоступно — тогда сеть исправляется через [Serial](#настройка-через-serial).
+ 
++## Устройства и триггеры
++
++### Добавление устройства
++
++«Кабинет» → «Устройства» → «+ Добавить»: название (до 31 байта, русская буква — 2 байта), GPIO, начальное состояние и **цвет линии устройства** на графике (выбирается при создании, по умолчанию подставляется первый неиспользованный цвет палитры; позже его можно изменить). Один GPIO нельзя назначить двум устройствам. Состояние устройства при редактировании не задаётся — его переключает кнопка «Включить/Выключить» в списке.
++
++### Триггеры
++
++Триггер — правило «когда условие выполнено, включить (или выключить) устройство». У устройства может быть до 8 триггеров, в том числе и на включение, и на выключение.
++
++| Тип | Условие | Пример |
++|---|---|---|
++| По температуре | значение `≤` (упала до) или `≥` (поднялась до) порога, °C | включить обогрев, когда температура ≤ 20.0 °C |
++| По влажности | то же, % | выключить увлажнитель, когда влажность ≥ 55 % |
++| По времени | время суток и дни недели | выключить свет в 23:00 по будням |
++
++Как это работает:
++
++- **Пороговый триггер срабатывает при переходе условия в «выполнено»**, а не на каждом замере. Поэтому ручное переключение реле не перебивается через 50 секунд: оно действует до следующего срабатывания.
++- **Гистерезис.** После срабатывания триггер «перезаряжается», только когда значение отойдёт от порога на 0.5 °C (температура) или 2 % (влажность). Это защищает реле от дребезга при шуме датчика у самой границы. Типовая пара — «включить при влажности ≤ 40 %» и «выключить при ≥ 55 %».
++- Сразу после сохранения устройства или перезагрузки условия оцениваются «с нуля»: если порог уже выполнен, триггер сработает при ближайшем замере. Переименование устройства или смена цвета выполненные триггеры не перезапускают.
++- Триггеры по температуре и влажности проверяются после каждого успешного чтения датчика (раз в ≤50 с), температура берётся с учётом коррекции из настроек. **При сбое датчика реле остаются в текущем состоянии** — не используйте автоматику как единственную защиту от перегрева, затопления и т. п.
++- **Триггеры по времени** срабатывают раз в минуту по часам устройства (NTP, часовой пояс `GMT_OFFSET_SEC`; в форме редактирования показано текущее время устройства). Если цикл задержался (например, на повторное чтение датчика), пропущенные до 5 минут догоняются; при скачке часов старые минуты не воспроизводятся. Пока время не синхронизировано, такие триггеры не работают.
++- Если одновременно сработали противоречивые триггеры, действует последний по порядку в списке.
++- Каждое срабатывание пишется в Serial: `[Device] «Название» (GPIOn): ВКЛ — триггер по влажности`.
++
++### Отрезки на графике
++
++Время, когда устройство было включено (вручную или триггером), рисуется на главной странице **цветным отрезком** под графиком в цвете устройства.
++
++- У каждого устройства своя строка («дорожка»), поэтому отрезки разных устройств **не пересекаются**. Дорожки есть только у устройств, которые включались в видимом периоде; при большом числе устройств они уменьшаются по высоте. Название и цвет устройства есть в легенде графика.
++- **Наведите курсор на отрезок** — подсказка покажет «Устройство «…» включено», время начала и конца (или «включено до сих пор») и длительность.
++- В подсказке обычной точки графика дополнительно перечислены устройства, которые были включены в её интервале, и сколько времени.
++- Отрезок, начавшийся позже последней точки графика, показывается короткой меткой у правого края и вытягивается до реальной длины, когда закроется следующая точка.
++- Журнал включений хранится в ОЗУ (до 384 завершённых отрезков, как и история графика) и сбрасывается при перезагрузке. Устройство, включённое до первой синхронизации времени, получает начало отрезка в момент синхронизации.
++
++> Название, цвет и время включения устройств отображаются на главной странице, **которая не защищена паролем** (как и показания датчика).
++
+ ## HTTP API
+ 
+ Простой API для скриптов и систем умного дома. **По умолчанию выключен.** Включается в кабинете: «Настройки» → «API». Там же можно задать пароль (необязательно).
+@@ -222,7 +265,7 @@ curl "http://webserver.local/api/sensor/temperature?key=mypassword"
+ - **Опрос датчика:** раз в 50 с; если период точек графика короче 100 с — чаще (не меньше двух замеров за окно). При сбое делается до 3 попыток; ошибка попадает в очередь сообщений интерфейса.
+ - **Переподключение WiFi:** первые 6 попыток с интервалом 10 с, затем раз в 60 с. Если связи нет дольше 5 минут, выполняется полный сброс WiFi-стека (не чаще раза в 2 минуты).
+ - **Время:** NTP (`pool.ntp.org`, `time.nist.gov`), часовой пояс задаётся константой `GMT_OFFSET_SEC`. История графика начинается после первой синхронизации времени.
+-- **Хранение:** настройки, устройства и параметры уведомлений лежат в NVS (пространства `settings`, `devices`, `notify`). История графика — только в ОЗУ.
++- **Хранение:** настройки, устройства и параметры уведомлений лежат в NVS (пространства `settings`, `devices`, `notify`). Для устройства хранятся две записи: `devN` (название, пин, состояние — формат прежних версий, поэтому ранее созданные устройства подхватываются) и `exN` (цвет и триггеры). История графика и журнал включений — только в ОЗУ. Запись в NVS из разных задач (веб, цикл, Serial) защищена общей блокировкой.
+ - **Уведомления** отправляются из основного цикла (TLS-рукопожатие блокирующее, занимает 1–3 с).
+ 
+ ## Безопасность
+@@ -230,6 +273,7 @@ curl "http://webserver.local/api/sensor/temperature?key=mypassword"
+ - Веб-интерфейс и API работают по обычному **HTTP** без шифрования — используйте их только в доверенной сети и не открывайте устройство в интернет напрямую.
+ - Смените пароль администратора по умолчанию `admin123`.
+ - Включайте API только если он нужен, и задайте для него пароль; не используйте тот же пароль, что и для кабинета или других сервисов.
++- Кабинет управляет реле: сессионная cookie выдаётся с `HttpOnly; SameSite=Strict`, чтобы сторонние сайты не могли переключать устройства от имени вошедшего администратора. Защиты от подбора пароля нет — не открывайте устройство в интернет.
+ - Пароли и токены хранятся в NVS в открытом виде.
+ 
+ ## Структура проекта
+@@ -237,6 +281,7 @@ curl "http://webserver.local/api/sensor/temperature?key=mypassword"
+ | Файл | Назначение |
+ |---|---|
+ | `esp32c3_dht22_webserver.ino` | основная прошивка: датчик, WiFi, веб-сервер, API, настройки, Serial |
+-| `web_pages.h` | HTML/JS страниц: главная, вход, кабинет |
++| `web_pages.h` | HTML/JS страниц: главная (график и дорожки устройств), вход, кабинет (устройства и триггеры) |
++| `triggers.h` | триггеры: структуры, проверка условий, гистерезис, разбор списка с формы (без зависимостей от Arduino) |
+ | `notify.h` | отправка уведомлений: Telegram (Bot API) и SMTP |
+ | `secrets.h` | ваши данные WiFi (создаётся вручную, в репозиторий не добавляйте) |
+diff --git a/esp32c3_dht22_webserver.ino b/esp32c3_dht22_webserver.ino
+index 0f01a25..51b832f 100644
+--- a/esp32c3_dht22_webserver.ino
++++ b/esp32c3_dht22_webserver.ino
+@@ -13,11 +13,15 @@
+  *   GET /api/sensor/uptime       — только аптайм, сек (text/plain)
+  *   Пароль (необязателен): заголовок X-API-Key или Authorization: Bearer, либо ?key=
+  *
++ * Устройства (реле на GPIO) с триггерами по температуре, влажности и времени;
++ * время их включения рисуется отрезками на графике главной страницы.
++ *
+  * Зависимости (Library Manager):
+- *   - DHT sensor library  by Adafruit  (+ Adafruit Unified Sensor)
+  *   - ESPAsyncWebServer   by me-no-dev
+  *   - AsyncTCP            by me-no-dev
+  *   Preferences, WiFiClientSecure, HTTPClient — встроены в ESP32 Arduino core 3.x
++ *   Библиотека DHT не нужна: датчик читается напрямую.
++ *   Схема разделов: «Huge APP» (прошивка не помещается в стандартные 1.3 МБ).
+  */
+ 
+ #include <WiFi.h>
+@@ -33,6 +37,7 @@
+ 
+ #include "secrets.h"
+ #include "notify.h"
++#include "triggers.h"
+ 
+ // TLS-рукопожатие уведомлений выполняется в loop() — стандартных 8 КБ стека может не хватить
+ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+@@ -154,6 +159,8 @@ static inline unsigned long dhtReadIntervalMs() {
+ #define MAX_DEVICES     16
+ #define DEV_NAME_LEN    32
+ 
++// Хранится в NVS как есть (ключ "devN"). Размер и порядок полей менять нельзя —
++// иначе устройства, сохранённые прежней прошивкой, перестанут читаться.
+ struct Device {
+   char     name[DEV_NAME_LEN];
+   uint8_t  pin;
+@@ -161,13 +168,61 @@ struct Device {
+   bool     used;    // true = слот занят
+ };
+ 
++// Расширение устройства (ключ "exN"): цвет на графике и триггеры. Лежит отдельно от Device,
++// чтобы устройства без этой записи читались и получали цвет по умолчанию и пустой список триггеров.
++#define DEV_EXT_VER 1
++struct DeviceExt {
++  uint8_t ver;
++  uint8_t color[3];            // R, G, B линии устройства на графике
++  uint8_t nTrig;
++  uint8_t _pad;
++  Trigger trig[MAX_TRIGGERS];
++};
++
+ static Device    devices[MAX_DEVICES];
++static DeviceExt devExt[MAX_DEVICES];
++static int8_t    trState[MAX_DEVICES][MAX_TRIGGERS];   // состояние условий порогового триггера (только в ОЗУ)
++static uint32_t  devOnSince[MAX_DEVICES];              // unix-время включения; 0 — выключено или время ещё не известно
+ static Preferences prefs;
+ 
++// Preferences — один общий объект, а писать в NVS приходится и из async_tcp (веб), и из loop (триггеры, Serial).
++// Без блокировки одновременный begin() отклоняется, и сохранение молча теряется.
++static SemaphoreHandle_t prefsMutex = nullptr;
++struct PrefsGuard {
++  PrefsGuard()  { if (prefsMutex) xSemaphoreTake(prefsMutex, portMAX_DELAY); }
++  ~PrefsGuard() { if (prefsMutex) xSemaphoreGive(prefsMutex); }
++};
++
++// Цвета по умолчанию (не совпадают с оранжевой температурой и голубой влажностью)
++static const uint8_t DEV_PALETTE[][3] = {
++  {0x22,0xc5,0x5e}, {0xa8,0x55,0xf7}, {0xf4,0x3f,0x5e}, {0xea,0xb3,0x08},
++  {0x14,0xb8,0xa6}, {0xec,0x48,0x99}, {0x84,0xcc,0x16}, {0x81,0x8c,0xf8}
++};
++#define DEV_PALETTE_N 8
++
++static void devDefaultExt(int idx, DeviceExt& e) {
++  memset(&e, 0, sizeof(e));
++  e.ver = DEV_EXT_VER;
++  memcpy(e.color, DEV_PALETTE[idx % DEV_PALETTE_N], 3);
++}
++
+ // Зарезервированные пины — нельзя назначать устройствам
+ static bool isPinReserved(uint8_t p) {
+   return p == DHT_PIN || p == LED_WIFI || p == LED_TX || p == BATTERY_PIN;
+ }
++static inline bool devPinUsable(uint8_t p) { return p <= 21 && !isPinReserved(p); }
++
++// Сначала уровень, потом режим OUTPUT — иначе у включённого реле на миг появляется LOW
++static void setPinOutput(uint8_t pin, bool on) {
++  digitalWrite(pin, on ? HIGH : LOW);
++  pinMode(pin, OUTPUT);
++  digitalWrite(pin, on ? HIGH : LOW);
++}
++static void releasePin(uint8_t pin) {
++  if (!devPinUsable(pin)) return;
++  digitalWrite(pin, LOW);
++  pinMode(pin, INPUT);
++}
+ 
+ // Допустимое сетевое имя: 1–31 символ, a-z, 0-9 и дефис, дефис не в начале/конце (RFC 1123)
+ static bool isValidHostName(const char* s) {
+@@ -182,40 +237,67 @@ static bool isValidHostName(const char* s) {
+ }
+ 
+ void loadDevices() {
++  PrefsGuard g;
+   prefs.begin("devices", true);  // read-only
+   for (int i = 0; i < MAX_DEVICES; i++) {
+     char key[12];
++    memset(&devices[i], 0, sizeof(Device));
++    devDefaultExt(i, devExt[i]);
++    for (int k = 0; k < MAX_TRIGGERS; k++) trState[i][k] = -1;
++    devOnSince[i] = 0;
++
+     snprintf(key, sizeof(key), "dev%d", i);
+-    if (prefs.isKey(key)) {
+-      prefs.getBytes(key, &devices[i], sizeof(Device));
+-      // Восстанавливаем физическое состояние пина с валидацией его номера
+-      if (devices[i].used && devices[i].pin <= 21 && !isPinReserved(devices[i].pin)) {
+-        pinMode(devices[i].pin, OUTPUT);
+-        digitalWrite(devices[i].pin, devices[i].state ? HIGH : LOW);
++    if (!prefs.isKey(key) || prefs.getBytesLength(key) != sizeof(Device)) continue;
++    prefs.getBytes(key, &devices[i], sizeof(Device));
++    devices[i].name[DEV_NAME_LEN - 1] = 0;
++    if (!devices[i].used) continue;
++
++    // Восстанавливаем физическое состояние пина с валидацией его номера
++    if (devPinUsable(devices[i].pin)) setPinOutput(devices[i].pin, devices[i].state);
++
++    // Цвет и триггеры; битая или отсутствующая запись — значения по умолчанию
++    snprintf(key, sizeof(key), "ex%d", i);
++    if (prefs.isKey(key) && prefs.getBytesLength(key) == sizeof(DeviceExt)) {
++      DeviceExt tmp;
++      prefs.getBytes(key, &tmp, sizeof(DeviceExt));
++      if (tmp.ver == DEV_EXT_VER) {
++        memcpy(devExt[i].color, tmp.color, 3);
++        int n = 0;
++        for (int k = 0; k < tmp.nTrig && k < MAX_TRIGGERS; k++) {
++          if (!trigValidate(tmp.trig[k])) devExt[i].trig[n++] = tmp.trig[k];
++        }
++        devExt[i].nTrig = (uint8_t)n;
+       }
+-    } else {
+-      memset(&devices[i], 0, sizeof(Device));
+-      devices[i].used = false;
+     }
+   }
+   prefs.end();
+ }
+ 
+-void saveDevice(int idx) {
++// Записывает устройство в NVS. e == nullptr — только Device (состояние), иначе ещё и цвет с триггерами.
++// Вызывать БЕЗ удержания dataMutex: запись во флеш может занять десятки миллисекунд.
++static void persistDevice(int idx, const Device& d, const DeviceExt* e) {
+   if (idx < 0 || idx >= MAX_DEVICES) return;
++  PrefsGuard g;
+   prefs.begin("devices", false);  // read-write
+   char key[12];
+   snprintf(key, sizeof(key), "dev%d", idx);
+-  prefs.putBytes(key, &devices[idx], sizeof(Device));
++  prefs.putBytes(key, &d, sizeof(Device));
++  if (e) {
++    snprintf(key, sizeof(key), "ex%d", idx);
++    prefs.putBytes(key, e, sizeof(DeviceExt));
++  }
+   prefs.end();
+ }
+ 
+ void deleteDeviceFromNVS(int idx) {
+   if (idx < 0 || idx >= MAX_DEVICES) return;
++  PrefsGuard g;
+   prefs.begin("devices", false);
+   char key[12];
+   snprintf(key, sizeof(key), "dev%d", idx);
+   prefs.remove(key);
++  snprintf(key, sizeof(key), "ex%d", idx);
++  prefs.remove(key);
+   prefs.end();
+ }
+ 
+@@ -259,6 +341,7 @@ void loadSettings() {
+ }
+ 
+ void saveSettings() {
++  PrefsGuard g;
+   prefs.begin("settings", false);
+   prefs.putFloat("tempOffset", tempOffset);
+   prefs.putBytes("adminPw",  adminPassword, strlen(adminPassword) + 1);
+@@ -319,6 +402,7 @@ void loadNotifySettings() {
+ }
+ 
+ void saveNotifySettings(const NotifyConfig& c) {
++  PrefsGuard g;
+   prefs.begin("notify", false);
+   prefs.putBool("tempEn", c.tempEn);
+   prefs.putFloat("tempMin", c.tempMin);
+@@ -468,6 +552,139 @@ static void pushError(const char* err) {
+   }
+ }
+ 
++// ════════════════════════════════════════════════════════
++//  ▸ ЖУРНАЛ ВКЛЮЧЕНИЙ УСТРОЙСТВ И ТРИГГЕРЫ
++//    Журнал хранится в ОЗУ (как и история графика) и сбрасывается при перезагрузке.
++//    В кольцо попадают только ЗАКРЫТЫЕ отрезки «устройство было включено»; текущий
++//    (ещё идущий) отрезок описывается devOnSince[] — его нельзя вытеснить из кольца.
++//    Всё ниже, что названо *_locked, вызывается под dataMutex.
++// ════════════════════════════════════════════════════════
++#define TIME_VALID_MIN  1704067200UL   // 2024-01-01: всё, что раньше, считаем «время не синхронизировано»
++#define ACT_MAX         384
++
++struct ActSeg { uint32_t start; uint32_t end; uint8_t dev; };
++static ActSeg actLog[ACT_MAX];
++static int    actHead  = 0;
++static int    actCount = 0;
++
++// Текущее unix-время или 0, если NTP ещё не синхронизирован
++static inline uint32_t nowUnix() {
++  time_t t; time(&t);
++  return t >= (time_t)TIME_VALID_MIN ? (uint32_t)t : 0;
++}
++
++static void actPush_locked(uint8_t dev, uint32_t start, uint32_t end) {
++  if (end <= start) return;                 // нулевой отрезок или скачок времени назад
++  actLog[actHead].start = start;
++  actLog[actHead].end   = end;
++  actLog[actHead].dev   = dev;
++  actHead = (actHead + 1) % ACT_MAX;
++  if (actCount < ACT_MAX) actCount++;
++}
++
++// Единственное место, где меняется состояние устройства (веб, триггеры, удаление):
++// состояние + пин + журнал. true — состояние действительно изменилось.
++static bool devApplyState_locked(int i, bool on) {
++  Device& d = devices[i];
++  if (!d.used || d.state == on) return false;
++  d.state = on;
++  if (devPinUsable(d.pin)) digitalWrite(d.pin, on ? HIGH : LOW);
++  const uint32_t t = nowUnix();
++  if (on) {
++    devOnSince[i] = t;                      // 0 — время ещё не синхронизировано, отметим позже (devStampOnSince)
++  } else {
++    if (devOnSince[i]) actPush_locked((uint8_t)i, devOnSince[i], t);
++    devOnSince[i] = 0;
++  }
++  return true;
++}
++
++// После первой синхронизации времени: включённым до неё устройствам ставим начало отрезка
++static void devStampOnSince() {
++  if (MUTEX_TAKE() != pdTRUE) return;
++  const uint32_t t = nowUnix();
++  if (t) for (int i = 0; i < MAX_DEVICES; i++) {
++    if (devices[i].used && devices[i].state && devOnSince[i] == 0) devOnSince[i] = t;
++  }
++  MUTEX_GIVE();
++}
++
++// Результат прохода движка: что поменялось (чтобы сохранить в NVS и записать в Serial уже без мьютекса)
++struct DevChange { Device snap; uint8_t idx; const char* why; };
++
++static void flushDevChanges(const DevChange* ch, int n) {
++  for (int k = 0; k < n; k++) {
++    Serial.printf("[Device] «%s» (GPIO%u): %s — %s\n", ch[k].snap.name, ch[k].snap.pin,
++                  ch[k].snap.state ? "ВКЛ" : "ВЫКЛ", ch[k].why);
++    persistDevice(ch[k].idx, ch[k].snap, nullptr);
++  }
++}
++
++// Вызывается после каждого успешного чтения датчика (t — уже с коррекцией, °C; h — %)
++static void runSensorTriggers(float t, float h) {
++  const int tt = (int)lroundf(t * 10.0f), ht = (int)lroundf(h * 10.0f);
++  DevChange ch[MAX_DEVICES];
++  int nCh = 0;
++  if (MUTEX_TAKE() != pdTRUE) return;       // следующий замер через ≤50 с
++  for (int i = 0; i < MAX_DEVICES; i++) {
++    if (!devices[i].used) continue;
++    const DeviceExt& e = devExt[i];
++    bool changed = false;
++    const char* why = "";
++    for (int k = 0; k < e.nTrig; k++) {
++      const Trigger& tr = e.trig[k];
++      if (tr.kind != TRG_TEMP && tr.kind != TRG_HUM) continue;
++      const int8_t prev = trState[i][k];
++      const int8_t cur  = trigEvalThreshold(tr, tr.kind == TRG_TEMP ? tt : ht, prev);
++      trState[i][k] = cur;
++      if (cur == 1 && prev != 1 && devApplyState_locked(i, tr.action != 0)) {
++        changed = true;
++        why = (tr.kind == TRG_TEMP) ? "триггер по температуре" : "триггер по влажности";
++      }
++    }
++    if (changed) { ch[nCh].snap = devices[i]; ch[nCh].idx = (uint8_t)i; ch[nCh].why = why; nCh++; }
++  }
++  MUTEX_GIVE();
++  flushDevChanges(ch, nCh);
++}
++
++// Раз в секунду из loop(): срабатывание триггеров по времени. Часы устройства — по часовому поясу GMT_OFFSET_SEC.
++// Если цикл «подвис» (повтор чтения датчика, TLS), пропущенные минуты (до 5) догоняются;
++// при скачке времени (первая синхронизация NTP, большая поправка) старые минуты не воспроизводятся.
++static void runTimeTriggers() {
++  static uint32_t lastMin = 0;              // последняя обработанная минута (unix / 60)
++  const uint32_t nowT = nowUnix();
++  if (!nowT) return;
++  const uint32_t m = nowT / 60;
++  if (lastMin == 0 || m < lastMin || m - lastMin > 5) lastMin = m - 1;
++  if (m == lastMin) return;
++
++  DevChange ch[MAX_DEVICES];
++  bool changed[MAX_DEVICES] = {false};
++  int nCh = 0;
++  if (MUTEX_TAKE() != pdTRUE) return;       // lastMin не сдвигаем — повторим на следующем проходе
++  for (uint32_t mm = lastMin + 1; mm <= m; mm++) {
++    const time_t tt = (time_t)mm * 60;
++    struct tm lt;
++    localtime_r(&tt, &lt);
++    const int minuteOfDay = lt.tm_hour * 60 + lt.tm_min;
++    for (int i = 0; i < MAX_DEVICES; i++) {
++      if (!devices[i].used) continue;
++      const DeviceExt& e = devExt[i];
++      for (int k = 0; k < e.nTrig; k++) {
++        if (trigTimeDue(e.trig[k], minuteOfDay, lt.tm_wday) && devApplyState_locked(i, e.trig[k].action != 0))
++          changed[i] = true;
++      }
++    }
++  }
++  for (int i = 0; i < MAX_DEVICES; i++) {
++    if (changed[i]) { ch[nCh].snap = devices[i]; ch[nCh].idx = (uint8_t)i; ch[nCh].why = "триггер по времени"; nCh++; }
++  }
++  MUTEX_GIVE();
++  lastMin = m;
++  flushDevChanges(ch, nCh);
++}
++
+ // ════════════════════════════════════════════════════════
+ //  ▸ ОБЪЕКТЫ
+ // ════════════════════════════════════════════════════════
+@@ -619,7 +836,9 @@ static float getBatteryVoltage() {
+ //  ▸ JSON /api/data  (статический буфер — нет heap alloc)
+ // ════════════════════════════════════════════════════════
+ // Размер с запасом под худший случай: шапка + очередь ошибок (с экранированием) + 14 байт на точку графика
+-#define JSON_BUF_SIZE (1024 + MAX_QUEUED_ERRORS * (ERROR_MSG_LEN * 2 + 4) + HISTORY_MAX_POINTS * 14)
++// + отрезки устройств (по 24 байта: два 10-значных времени со скобками и запятой) + заголовки устройств
++#define JSON_BUF_SIZE (1024 + MAX_QUEUED_ERRORS * (ERROR_MSG_LEN * 2 + 4) + HISTORY_MAX_POINTS * 14 \
++                       + (ACT_MAX + MAX_DEVICES) * 24 + MAX_DEVICES * (DEV_NAME_LEN * 6 + 80))
+ static char jsonBuf[JSON_BUF_SIZE];
+ 
+ // Безопасный макрос для добавления в буфер JSON без риска переполнения
+@@ -641,15 +860,16 @@ static void appendTenths(char*& p, char* end, float v) {
+ 
+ // Всё, что обновляется на главной странице, отдаётся одним запросом:
+ // показания, батарея, ОЗУ, аптайм, подпись платы, очередь ошибок и график.
++// nullptr — не удалось взять мьютекс (вызывающий отвечает 503: страница повторит запрос, а не сочтёт ответ данными)
+ static const char* buildApiJson() {
++  struct DevView { char name[DEV_NAME_LEN]; uint8_t color[3]; uint32_t since; bool used; };
+   static char localErrors[MAX_QUEUED_ERRORS][ERROR_MSG_LEN];
+   static HistPoint snap[HISTORY_MAX_POINTS];   // снимок последних histPoints точек (старые → новые)
++  static ActSeg    segSnap[ACT_MAX];           // снимок журнала включений (старые → новые)
++  static DevView   devSnap[MAX_DEVICES];
+   int localErrorCount = 0;
+ 
+-  if (MUTEX_TAKE() != pdTRUE) {
+-    strncpy(jsonBuf, "{\"error\":\"busy\"}", JSON_BUF_SIZE);
+-    return jsonBuf;
+-  }
++  if (MUTEX_TAKE() != pdTRUE) return nullptr;
+   float lt = curTemp, lh = curHum;
+   float vBatSnap = filteredBatVolts;  // снимок под мьютексом — защита от гонки с loop()
+ 
+@@ -668,6 +888,18 @@ static const char* buildApiJson() {
+   int start = (historyHead - nPts + HISTORY_MAX_POINTS) % HISTORY_MAX_POINTS;
+   for (int i = 0; i < nPts; i++) snap[i] = history[(start + i) % HISTORY_MAX_POINTS];
+ 
++  // Снимок журнала включений и устройств (для отрезков на графике)
++  const int nSeg = actCount;
++  const int segStart = (actHead - actCount + ACT_MAX) % ACT_MAX;
++  for (int i = 0; i < nSeg; i++) segSnap[i] = actLog[(segStart + i) % ACT_MAX];
++  for (int i = 0; i < MAX_DEVICES; i++) {
++    devSnap[i].used = devices[i].used;
++    if (!devices[i].used) continue;
++    memcpy(devSnap[i].name, devices[i].name, DEV_NAME_LEN);
++    memcpy(devSnap[i].color, devExt[i].color, 3);
++    devSnap[i].since = devOnSince[i];
++  }
++
+   // Копируем и очищаем очередь ошибок
+   localErrorCount = errorQueueCount;
+   for (int i = 0; i < localErrorCount; i++) {
+@@ -693,7 +925,7 @@ static const char* buildApiJson() {
+   jsonEscape(lbl, sizeof(lbl), siteLabel);
+ 
+   char* p = jsonBuf, *end = jsonBuf + JSON_BUF_SIZE - 1;
+-  unsigned long uptime = millis() / 1000;
++  unsigned long uptime = (unsigned long)(esp_timer_get_time() / 1000000LL);   // 64-битный счётчик: millis() обнуляется через 49 суток
+   APPEND_JSON("{\"unixSec\":%lu,\"uptime\":%lu,\"batVolts\":%.2f,\"batLevel\":%d,\"dhtError\":%s,\"wifiRecon\":%d,\"mutexTO\":%lu,"
+               "\"heapFree\":%lu,\"heapTotal\":%lu,\"label\":\"%s\",\"errors\":[",
+               (unsigned long)nowT, uptime, vBat, batLvl,
+@@ -731,6 +963,41 @@ static const char* buildApiJson() {
+     if (i && p < end) *p++ = ',';
+     appendTenths(p, end, snap[i].hum);
+   }
++
++  // Отрезки «устройство включено»: devs[{id,name,color,seg:[[начало,конец],...]}], конец 0 — включено до сих пор.
++  // Берём только устройства, у которых есть отрезок в видимом окне графика; их линии страница рисует
++  // каждую в своей строке, поэтому отрезки разных устройств не пересекаются.
++  APPEND_JSON("],\"devs\":[");
++  if (nPts >= 2) {
++    const uint32_t windowStart = snap[nPts - 1].ts - (uint32_t)(nPts - 1) * step;   // время самой старой точки, как её восстановит страница
++    bool firstDev = true;
++    for (int d = 0; d < MAX_DEVICES; d++) {
++      if (!devSnap[d].used) continue;
++      char nm[DEV_NAME_LEN * 6 + 8];
++      jsonEscape(nm, sizeof(nm), devSnap[d].name);
++      int emitted = 0;
++      for (int sIdx = 0; sIdx <= nSeg; sIdx++) {
++        uint32_t a, b;
++        if (sIdx < nSeg) {
++          if (segSnap[sIdx].dev != d) continue;
++          a = segSnap[sIdx].start; b = segSnap[sIdx].end;
++          if (b <= windowStart) continue;           // закончился до начала графика
++        } else {
++          if (!devSnap[d].since) continue;          // сейчас выключено (или время неизвестно)
++          a = devSnap[d].since; b = 0;
++        }
++        if (a > (uint32_t)nowT) continue;           // защита от скачка часов назад
++        if (!emitted) {
++          APPEND_JSON("%s{\"id\":%d,\"name\":\"%s\",\"color\":\"#%02x%02x%02x\",\"seg\":[",
++                      firstDev ? "" : ",", d, nm, devSnap[d].color[0], devSnap[d].color[1], devSnap[d].color[2]);
++          firstDev = false;
++        }
++        APPEND_JSON("%s[%lu,%lu]", emitted ? "," : "", (unsigned long)a, (unsigned long)b);
++        emitted++;
++      }
++      if (emitted) APPEND_JSON("]}");
++    }
++  }
+   APPEND_JSON("]}}");
+   *p = 0;
+   return jsonBuf;
+@@ -738,40 +1005,52 @@ static const char* buildApiJson() {
+ 
+ // ════════════════════════════════════════════════════════
+ //  ▸ JSON /api/devices
++//    {"time":"HH:MM","tz":<сек>,"maxTrig":8,"devices":[{id,name,pin,state,color,trg:[{k,a,c,v,d}]}]}
++//    k — тип (1 темп., 2 влажн., 3 время), a — действие (1 вкл), c — сравнение (1 «>=»),
++//    v — порог в десятых долях или минута суток, d — маска дней недели (бит 0 = воскресенье)
+ // ════════════════════════════════════════════════════════
+-#define DEV_JSON_SIZE 2048
++#define DEV_JSON_SIZE (160 + MAX_DEVICES * (DEV_NAME_LEN * 6 + 96 + MAX_TRIGGERS * 44))
+ static char devJsonBuf[DEV_JSON_SIZE];
+ 
++// nullptr — не удалось взять мьютекс (отвечаем 503, страница оставит прежний список)
+ static const char* buildDevicesJson() {
+-  // Снимок devices[] под мьютексом — защита от гонки с async_tcp задачей
+-  static Device snapDevices[MAX_DEVICES];
+-  if (MUTEX_TAKE() == pdTRUE) {
+-    memcpy(snapDevices, devices, sizeof(devices));
+-    MUTEX_GIVE();
+-  } else {
+-    strncpy(devJsonBuf, "[]", DEV_JSON_SIZE);
+-    return devJsonBuf;
++  // Снимок под мьютексом — защита от гонки с триггерами (loop) и другими запросами
++  static Device    snapDev[MAX_DEVICES];
++  static DeviceExt snapExt[MAX_DEVICES];
++  if (MUTEX_TAKE() != pdTRUE) return nullptr;
++  memcpy(snapDev, devices, sizeof(devices));
++  memcpy(snapExt, devExt, sizeof(devExt));
++  MUTEX_GIVE();
++
++  char hhmm[8] = "";
++  const uint32_t t = nowUnix();
++  if (t) {
++    const time_t tt = (time_t)t;
++    struct tm lt;
++    localtime_r(&tt, &lt);
++    snprintf(hhmm, sizeof(hhmm), "%02d:%02d", lt.tm_hour, lt.tm_min);
+   }
+ 
+   char* p = devJsonBuf, *end = devJsonBuf + DEV_JSON_SIZE - 1;
+-  APPEND_JSON("[");
++  APPEND_JSON("{\"time\":\"%s\",\"tz\":%ld,\"maxTrig\":%d,\"devices\":[", hhmm, (long)(GMT_OFFSET_SEC + DAYLIGHT_OFFSET_SEC), MAX_TRIGGERS);
+   bool first = true;
+   for (int i = 0; i < MAX_DEVICES; i++) {
+-    if (!snapDevices[i].used) continue;
+-    // Экранируем имя: заменяем " на \"
+-    char safeName[DEV_NAME_LEN * 2];
+-    int si = 0;
+-    for (int k = 0; snapDevices[i].name[k] && si < (int)sizeof(safeName)-2; k++) {
+-      if (snapDevices[i].name[k] == '"') safeName[si++] = '\\';
+-      safeName[si++] = snapDevices[i].name[k];
+-    }
+-    safeName[si] = 0;
+-    APPEND_JSON("%s{\"id\":%d,\"name\":\"%s\",\"pin\":%d,\"state\":%s}",
+-                first ? "" : ",", i, safeName, snapDevices[i].pin,
+-                snapDevices[i].state ? "true" : "false");
++    if (!snapDev[i].used) continue;
++    char safeName[DEV_NAME_LEN * 6 + 8];
++    jsonEscape(safeName, sizeof(safeName), snapDev[i].name);
++    const DeviceExt& e = snapExt[i];
++    APPEND_JSON("%s{\"id\":%d,\"name\":\"%s\",\"pin\":%d,\"state\":%s,\"color\":\"#%02x%02x%02x\",\"trg\":[",
++                first ? "" : ",", i, safeName, snapDev[i].pin, snapDev[i].state ? "true" : "false",
++                e.color[0], e.color[1], e.color[2]);
++    for (int k = 0; k < e.nTrig && k < MAX_TRIGGERS; k++) {
++      APPEND_JSON("%s{\"k\":%d,\"a\":%d,\"c\":%d,\"v\":%d,\"d\":%d}", k ? "," : "",
++                  e.trig[k].kind, e.trig[k].action, e.trig[k].cmp, e.trig[k].value, e.trig[k].days);
++    }
++    APPEND_JSON("]}");
+     first = false;
+   }
+-  APPEND_JSON("]");
++  APPEND_JSON("]}");
++  *p = 0;
+   return devJsonBuf;
+ }
+ 
+@@ -1047,6 +1326,15 @@ static void apiSensorHandler(AsyncWebServerRequest* req, char what) {
+ // ════════════════════════════════════════════════════════
+ #include "web_pages.h"
+ 
++// "rrggbb" → три байта; false, если это не ровно 6 шестнадцатеричных цифр
++static bool parseHexColor(const char* s, uint8_t out[3]) {
++  if (strlen(s) != 6) return false;
++  for (int i = 0; i < 6; i++) if (!isxdigit((unsigned char)s[i])) return false;
++  const unsigned long v = strtoul(s, nullptr, 16);
++  out[0] = (v >> 16) & 0xFF; out[1] = (v >> 8) & 0xFF; out[2] = v & 0xFF;
++  return true;
++}
++
+ // ════════════════════════════════════════════════════════
+ //  ▸ setup
+ // ════════════════════════════════════════════════════════
+@@ -1063,6 +1351,8 @@ void setup() {
+ 
+   dataMutex = xSemaphoreCreateMutex();
+   configASSERT(dataMutex);
++  prefsMutex = xSemaphoreCreateMutex();
++  configASSERT(prefsMutex);
+ 
+   pinMode(DHT_PIN, INPUT_PULLUP);
+   initHistory();
+@@ -1108,7 +1398,9 @@ void setup() {
+   // Всё обновляемое на главной (показания, батарея, ОЗУ, аптайм, подпись платы, график) — одним запросом
+   server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest* req) {
+     blinkTx();
+-    req->send(200, "application/json", buildApiJson());
++    const char* j = buildApiJson();
++    if (!j) { req->send(503, "application/json", "{\"error\":\"busy\"}"); return; }
++    req->send(200, "application/json", j);
+   });
+ 
+   // Внешний API. Подпути регистрируются раньше /api/sensor: маршруты сопоставляются по префиксу.
+@@ -1132,8 +1424,8 @@ void setup() {
+       if (pw == adminPassword) {
+         generateToken();
+         AsyncWebServerResponse* resp = req->beginResponse(200, "application/json", "{\"ok\":true}");
+-        char cookie[80];
+-        snprintf(cookie, sizeof(cookie), "esp_sess=%s; Path=/; HttpOnly", sessionToken);
++        char cookie[112];
++        snprintf(cookie, sizeof(cookie), "esp_sess=%s; Path=/; HttpOnly; SameSite=Strict", sessionToken);
+         resp->addHeader("Set-Cookie", cookie);
+         req->send(resp);
+         return;
+@@ -1159,71 +1451,121 @@ void setup() {
+     req->send_P(200, "text/html; charset=utf-8", HTML_ADMIN);
+   });
+ 
+-  // GET /api/devices — список устройств (только авторизованным)
++  // GET /api/devices — список устройств с цветом и триггерами (только авторизованным)
+   server.on("/api/devices", HTTP_GET, [](AsyncWebServerRequest* req) {
+     blinkTx();
+     if (!isAuthorized(req)) { req->send(403, "application/json", "{\"error\":\"forbidden\"}"); return; }
+-    req->send(200, "application/json", buildDevicesJson());
++    const char* j = buildDevicesJson();
++    if (!j) { req->send(503, "application/json", "{\"error\":\"busy\"}"); return; }
++    req->send(200, "application/json", j);
+   });
+ 
+-  // POST /api/device/save — добавить или изменить
++  // POST /api/device/save — добавить (id = -1 или не передан) или изменить устройство.
++  // Параметры: name, pin, color (rrggbb), trg (список триггеров, см. trigParseList), state (только при создании).
++  // color и trg необязательны: не переданные остаются как были (у нового — цвет из палитры, без триггеров).
+   server.on("/api/device/save", HTTP_POST, [](AsyncWebServerRequest* req) {
+     blinkTx();
+     if (!isAuthorized(req)) { req->send(403, "application/json", "{\"error\":\"forbidden\"}"); return; }
+ 
+-    if (!req->hasParam("name",true) || !req->hasParam("pin",true) || !req->hasParam("state",true)) {
+-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"missing params\"}");
+-      return;
+-    }
++    auto fail = [req](const char* msg) {
++      char esc[256], buf[300];
++      jsonEscape(esc, sizeof(esc), msg);
++      snprintf(buf, sizeof(buf), "{\"ok\":false,\"err\":\"%s\"}", esc);
++      req->send(200, "application/json", buf);
++    };
+ 
+-    int    id    = req->hasParam("id",true) ? req->getParam("id",true)->value().toInt() : -1;
+-    const String& nameStr = req->getParam("name",true)->value();
+-    int    pin   = req->getParam("pin",true)->value().toInt();
+-    bool   state = req->getParam("state",true)->value().toInt() != 0;
++    if (!req->hasParam("name", true) || !req->hasParam("pin", true)) { fail("missing params"); return; }
++    const int id = req->hasParam("id", true) ? req->getParam("id", true)->value().toInt() : -1;
++    String nameStr = req->getParam("name", true)->value();
++    nameStr.trim();
++    const int pin = req->getParam("pin", true)->value().toInt();
+ 
+-    // Валидация
+-    if (nameStr.length() == 0 || nameStr.length() > 31) {
+-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"invalid name\"}"); return;
++    // Валидация. Длина названия — в байтах (буфер 32 байта, русская буква занимает 2)
++    if (nameStr.length() == 0 || nameStr.length() > DEV_NAME_LEN - 1) {
++      fail("Название: от 1 до 31 байта (русская буква занимает 2 байта)"); return;
+     }
+-    if (pin < 0 || pin > 21) {
+-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"invalid pin\"}"); return;
++    if (pin < 0 || pin > 21) { fail("GPIO должен быть от 0 до 21"); return; }
++    if (isPinReserved((uint8_t)pin)) { fail("Этот GPIO занят под датчик, светодиоды или батарею"); return; }
++
++    uint8_t color[3] = {0, 0, 0};
++    const bool haveColor = req->hasParam("color", true);
++    if (haveColor) {
++      String c = req->getParam("color", true)->value();
++      c.trim();
++      if (c.startsWith("#")) c.remove(0, 1);
++      if (!parseHexColor(c.c_str(), color)) { fail("Цвет: формат #rrggbb"); return; }
+     }
+-    if (isPinReserved((uint8_t)pin)) {
+-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"pin reserved\"}"); return;
++
++    Trigger newTrig[MAX_TRIGGERS];
++    int nNew = 0;
++    const bool haveTrg = req->hasParam("trg", true);
++    if (haveTrg) {
++      const char* err = trigParseList(req->getParam("trg", true)->value().c_str(), newTrig, nNew);
++      if (err) { fail(err); return; }
+     }
++    const bool wantOn = req->hasParam("state", true) && req->getParam("state", true)->value().toInt() != 0;
+ 
+-    // Ищем слот: если id=-1 — новый, иначе редактируем
++    if (MUTEX_TAKE() != pdTRUE) { fail("Устройство занято, повторите попытку"); return; }
++    const bool isNew = (id < 0);
+     int slot = -1;
+-    if (id >= 0 && id < MAX_DEVICES && devices[id].used) {
+-      slot = id;
++    char errBuf[96] = "";
++    if (isNew) {
++      for (int i = 0; i < MAX_DEVICES; i++) if (!devices[i].used) { slot = i; break; }
++      if (slot < 0) snprintf(errBuf, sizeof(errBuf), "Достигнут предел: %d устройств", MAX_DEVICES);
++    } else if (id >= MAX_DEVICES || !devices[id].used) {
++      snprintf(errBuf, sizeof(errBuf), "Устройство не найдено (возможно, оно уже удалено)");
+     } else {
+-      // Найти первый свободный слот
+-      for (int i = 0; i < MAX_DEVICES; i++) {
+-        if (!devices[i].used) { slot = i; break; }
++      slot = id;
++    }
++    // Один GPIO — одно устройство: иначе два реле дрались бы за один пин
++    if (!errBuf[0]) {
++      for (int j = 0; j < MAX_DEVICES; j++) {
++        if (j != slot && devices[j].used && devices[j].pin == (uint8_t)pin) {
++          snprintf(errBuf, sizeof(errBuf), "GPIO %d уже используется устройством «%s»", pin, devices[j].name);
++          break;
++        }
+       }
+     }
+-    if (slot < 0) {
+-      req->send(200, "application/json", "{\"ok\":false,\"err\":\"no slots\"}"); return;
++    if (errBuf[0]) { MUTEX_GIVE(); fail(errBuf); return; }
++
++    Device& d = devices[slot];
++    if (isNew) {
++      memset(&d, 0, sizeof(d));
++      devDefaultExt(slot, devExt[slot]);
++      for (int k = 0; k < MAX_TRIGGERS; k++) trState[slot][k] = -1;
++      devOnSince[slot] = 0;
++      d.used = true;                         // state = false: включим ниже через общий путь, чтобы попало в журнал
++    } else if (d.pin != (uint8_t)pin) {
++      releasePin(d.pin);                     // старый пин отпускаем (в LOW, затем вход)
+     }
+-
+-    // Если пин изменился — обнуляем старый
+-    if (devices[slot].used && devices[slot].pin != (uint8_t)pin) {
+-      if (!isPinReserved(devices[slot].pin)) {
+-        pinMode(devices[slot].pin, INPUT);
++    strncpy(d.name, nameStr.c_str(), DEV_NAME_LEN - 1);
++    d.name[DEV_NAME_LEN - 1] = 0;
++    d.pin = (uint8_t)pin;
++    setPinOutput(d.pin, d.state);
++    if (isNew && wantOn) devApplyState_locked(slot, true);
++
++    if (haveColor) memcpy(devExt[slot].color, color, 3);
++    if (haveTrg) {
++      // Память «условие уже выполнено» сохраняем только у неизменившихся триггеров: переименование
++      // или смена цвета не должны заново запускать триггер и перебивать ручное переключение.
++      DeviceExt& e = devExt[slot];
++      int8_t keep[MAX_TRIGGERS];
++      for (int k = 0; k < MAX_TRIGGERS; k++) {
++        keep[k] = (k < nNew && k < e.nTrig && memcmp(&e.trig[k], &newTrig[k], sizeof(Trigger)) == 0) ? trState[slot][k] : (int8_t)-1;
+       }
++      memset(e.trig, 0, sizeof(e.trig));
++      for (int k = 0; k < nNew; k++) e.trig[k] = newTrig[k];
++      e.nTrig = (uint8_t)nNew;
++      for (int k = 0; k < MAX_TRIGGERS; k++) trState[slot][k] = keep[k];
+     }
++    const Device    dSave = d;
++    const DeviceExt eSave = devExt[slot];
++    MUTEX_GIVE();
++    persistDevice(slot, dSave, &eSave);
+ 
+-    strncpy(devices[slot].name, nameStr.c_str(), DEV_NAME_LEN - 1);
+-    devices[slot].name[DEV_NAME_LEN - 1] = 0;
+-    devices[slot].pin   = (uint8_t)pin;
+-    devices[slot].state = state;
+-    devices[slot].used  = true;
+-
+-    pinMode(pin, OUTPUT);
+-    digitalWrite(pin, state ? HIGH : LOW);
+-    saveDevice(slot);
+-
+-    req->send(200, "application/json", "{\"ok\":true}");
++    char ok[40];
++    snprintf(ok, sizeof(ok), "{\"ok\":true,\"id\":%d}", slot);
++    req->send(200, "application/json", ok);
+   });
+ 
+   // POST /api/device/delete
+@@ -1232,17 +1574,19 @@ void setup() {
+     if (!isAuthorized(req)) { req->send(403, "application/json", "{\"error\":\"forbidden\"}"); return; }
+     if (!req->hasParam("id", true)) { req->send(200, "application/json", "{\"ok\":false}"); return; }
+ 
+-    int id = req->getParam("id", true)->value().toInt();
++    const int id = req->getParam("id", true)->value().toInt();
++    if (MUTEX_TAKE() != pdTRUE) { req->send(200, "application/json", "{\"ok\":false,\"err\":\"Устройство занято, повторите попытку\"}"); return; }
+     if (id < 0 || id >= MAX_DEVICES || !devices[id].used) {
++      MUTEX_GIVE();
+       req->send(200, "application/json", "{\"ok\":false,\"err\":\"not found\"}"); return;
+     }
+-    // Гасим пин перед удалением
+-    if (!isPinReserved(devices[id].pin)) {
+-      digitalWrite(devices[id].pin, LOW);
+-      pinMode(devices[id].pin, INPUT);
+-    }
++    devApplyState_locked(id, false);         // гасит пин и закрывает отрезок на графике
++    releasePin(devices[id].pin);
+     memset(&devices[id], 0, sizeof(Device));
+-    devices[id].used = false;
++    devDefaultExt(id, devExt[id]);
++    for (int k = 0; k < MAX_TRIGGERS; k++) trState[id][k] = -1;
++    devOnSince[id] = 0;
++    MUTEX_GIVE();
+     deleteDeviceFromNVS(id);
+     req->send(200, "application/json", "{\"ok\":true}");
+   });
+@@ -1607,15 +1951,16 @@ void setup() {
+     if (!isAuthorized(req)) { req->send(403, "application/json", "{\"error\":\"forbidden\"}"); return; }
+     if (!req->hasParam("id", true)) { req->send(200, "application/json", "{\"ok\":false}"); return; }
+ 
+-    int id = req->getParam("id", true)->value().toInt();
++    const int id = req->getParam("id", true)->value().toInt();
++    if (MUTEX_TAKE() != pdTRUE) { req->send(200, "application/json", "{\"ok\":false,\"err\":\"Устройство занято, повторите попытку\"}"); return; }
+     if (id < 0 || id >= MAX_DEVICES || !devices[id].used) {
++      MUTEX_GIVE();
+       req->send(200, "application/json", "{\"ok\":false,\"err\":\"not found\"}"); return;
+     }
+-    devices[id].state = !devices[id].state;
+-    if (!isPinReserved(devices[id].pin)) {
+-      digitalWrite(devices[id].pin, devices[id].state ? HIGH : LOW);
+-    }
+-    saveDevice(id);
++    devApplyState_locked(id, !devices[id].state);   // триггеры при этом не трогаем: ручное переключение действует до следующего срабатывания
++    const Device dSave = devices[id];
++    MUTEX_GIVE();
++    persistDevice(id, dSave, nullptr);
+     req->send(200, "application/json", "{\"ok\":true}");
+   });
+ 
+@@ -1756,6 +2101,7 @@ void loop() {
+         addSampleToSlot(t, h);
+         MUTEX_GIVE();
+       }
++      runSensorTriggers(t, h);   // реле реагируют сразу, до (блокирующей) отправки уведомлений
+       checkAlerts(t, h);
+     } else {
+       lastDhtReadFailed = true;
+@@ -1782,6 +2128,7 @@ void loop() {
+     if (t > 1704067200UL) {
+       ntpSynced = true; lastSlotOpen = now;
+       if (MUTEX_TAKE() == pdTRUE) { openNewSlot(t); MUTEX_GIVE(); }
++      devStampOnSince();   // устройствам, включённым до синхронизации времени, ставим начало отрезка
+       Serial.println("[History] Первое окно открыто.");
+     }
+   } else if (now - lastSlotOpen >= slotMs) {
+@@ -1790,6 +2137,13 @@ void loop() {
+     if (MUTEX_TAKE() == pdTRUE) { closeCurrentSlot(); openNewSlot(t); MUTEX_GIVE(); }
+   }
+ 
++  // 3a. Триггеры устройств по времени суток — проверка раз в секунду
++  static unsigned long lastTimeTrig = 0;
++  if (now - lastTimeTrig >= 1000) {
++    lastTimeTrig = now;
++    runTimeTriggers();
++  }
++
+   // 4. Опрос батареи раз в 60 сек
+   static unsigned long lastBatteryRead = 0;
+   if (filteredBatVolts < 0.0f || now - lastBatteryRead >= 60000) {
+diff --git a/triggers.h b/triggers.h
+new file mode 100644
+index 0000000..c4be2ea
+--- /dev/null
++++ b/triggers.h
+@@ -0,0 +1,128 @@
++#pragma once
++// ════════════════════════════════════════════════════════
++//  Триггеры устройств: структуры, проверка условий, разбор строки с формы.
++//  Файл не зависит от Arduino/ESP-IDF — логику можно прогнать юнит-тестами на ПК.
++// ════════════════════════════════════════════════════════
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++
++#define MAX_TRIGGERS 8
++
++enum TrigKind : uint8_t {
++  TRG_NONE = 0,
++  TRG_TEMP = 1,   // по температуре
++  TRG_HUM  = 2,   // по влажности
++  TRG_TIME = 3    // по времени суток (и дням недели)
++};
++
++// Один триггер: «когда <условие> — <включить/выключить> устройство»
++struct Trigger {
++  uint8_t kind;    // TrigKind
++  uint8_t action;  // 1 — включить, 0 — выключить
++  uint8_t cmp;     // TEMP/HUM: 0 — значение <= порога, 1 — значение >= порога
++  uint8_t days;    // TIME: маска дней недели, бит 0 = воскресенье (как tm_wday), бит 6 = суббота
++  int16_t value;   // TEMP/HUM: порог в десятых долях (25.5 °C → 255); TIME: минута суток 0..1439
++};
++
++// Гистерезис «возврата» условия (в десятых долей): после срабатывания триггер сможет
++// сработать снова, только когда значение отойдёт от порога на эту величину.
++// Он защищает реле от «дребезга» при шуме датчика у самой границы.
++#define TRIG_TEMP_HYST_T  5     // 0.5 °C
++#define TRIG_HUM_HYST_T   20    // 2.0 %
++
++#define TRIG_TEMP_MIN_T   (-400)
++#define TRIG_TEMP_MAX_T   800
++#define TRIG_HUM_MIN_T    0
++#define TRIG_HUM_MAX_T    1000
++
++// Проверка одного триггера. nullptr — всё в порядке, иначе текст ошибки для интерфейса.
++static inline const char* trigValidate(const Trigger& t) {
++  if (t.action > 1) return "Триггер: действие должно быть «включить» или «выключить»";
++  switch (t.kind) {
++    case TRG_TEMP:
++      if (t.cmp > 1) return "Триггер: неверное условие сравнения";
++      if (t.value < TRIG_TEMP_MIN_T || t.value > TRIG_TEMP_MAX_T) return "Температура в триггере: от -40 до 80 °C";
++      return nullptr;
++    case TRG_HUM:
++      if (t.cmp > 1) return "Триггер: неверное условие сравнения";
++      if (t.value < TRIG_HUM_MIN_T || t.value > TRIG_HUM_MAX_T) return "Влажность в триггере: от 0 до 100 %";
++      return nullptr;
++    case TRG_TIME:
++      if (t.value < 0 || t.value > 1439) return "Время в триггере: от 00:00 до 23:59";
++      if ((t.days & 0x7F) == 0 || (t.days & 0x80)) return "Триггер по времени: выберите хотя бы один день недели";
++      return nullptr;
++    default:
++      return "Триггер: неизвестный тип";
++  }
++}
++
++// Приводит неиспользуемые поля к нулю, чтобы в NVS и в JSON не было «мусора».
++static inline void trigNormalize(Trigger& t) {
++  if (t.kind == TRG_TIME) t.cmp = 0;
++  else                    t.days = 0;
++}
++
++// Состояние условия порогового триггера: -1 — ещё не вычислялось, 0 — не выполнено, 1 — выполнено.
++// vt — текущее значение в десятых долей. Триггер срабатывает на переходе в «выполнено»
++// (prev != 1 → 1), поэтому ручное переключение реле не перебивается на каждом замере.
++static inline int8_t trigEvalThreshold(const Trigger& t, int vt, int8_t prev) {
++  const int hyst = (t.kind == TRG_TEMP) ? TRIG_TEMP_HYST_T : TRIG_HUM_HYST_T;
++  if (t.cmp == 0) {                       // значение <= порога
++    if (vt <= t.value) return 1;
++    if (prev == 1 && vt <= t.value + hyst) return 1;
++  } else {                                // значение >= порога
++    if (vt >= t.value) return 1;
++    if (prev == 1 && vt >= t.value - hyst) return 1;
++  }
++  return 0;
++}
++
++// Наступило ли время срабатывания триггера по времени (minuteOfDay 0..1439, wday 0..6, 0 = воскресенье)
++static inline bool trigTimeDue(const Trigger& t, int minuteOfDay, int wday) {
++  return t.kind == TRG_TIME && t.value == minuteOfDay && (t.days & (1 << wday)) != 0;
++}
++
++// ── Разбор строки с веб-формы ───────────────────────────
++// Формат: "kind,action,cmp,value,days;kind,action,cmp,value,days;..."
++// Пустая строка — триггеров нет. Возвращает nullptr или текст ошибки; n — число разобранных триггеров.
++static inline const char* trigParseList(const char* s, Trigger* out, int& n) {
++  n = 0;
++  if (!s) return nullptr;
++  while (*s == ' ') s++;
++  if (*s == 0) return nullptr;
++  if (strlen(s) > 256) return "Слишком длинный список триггеров";
++
++  const char* p = s;
++  while (*p) {
++    long f[5];
++    for (int i = 0; i < 5; i++) {
++      char* e = nullptr;
++      f[i] = strtol(p, &e, 10);
++      if (e == p) return "Некорректный формат списка триггеров";
++      p = e;
++      const char sep = (i < 4) ? ',' : ';';
++      if (i < 4) {
++        if (*p != sep) return "Некорректный формат списка триггеров";
++        p++;
++      } else {
++        if (*p == ';') p++;
++        else if (*p != 0) return "Некорректный формат списка триггеров";
++      }
++    }
++    if (n >= MAX_TRIGGERS) return "Слишком много триггеров (максимум 8)";
++    if (f[0] < 0 || f[0] > 255 || f[1] < 0 || f[1] > 255 || f[2] < 0 || f[2] > 255 ||
++        f[3] < -32768 || f[3] > 32767 || f[4] < 0 || f[4] > 255)
++      return "Некорректные значения триггера";
++    Trigger t;
++    t.kind = (uint8_t)f[0]; t.action = (uint8_t)f[1]; t.cmp = (uint8_t)f[2];
++    t.value = (int16_t)f[3]; t.days = (uint8_t)f[4];
++    const char* err = trigValidate(t);
++    if (err) return err;
++    trigNormalize(t);
++    out[n++] = t;
++    while (*p == ' ') p++;
++  }
++  return nullptr;
++}
+diff --git a/web_pages.h b/web_pages.h
+index 4d8ca07..9061cb8 100644
+--- a/web_pages.h
++++ b/web_pages.h
+@@ -138,15 +138,29 @@ function showToast(msg, type = 'error') {
+ (function(){
+   const cv=document.getElementById('chart'),ctx=cv.getContext('2d'),tip=document.getElementById('tip');
+   const DPR=window.devicePixelRatio||1;
+-  let data={step:60,times:[],temp:[],hum:[]};
+-  // Сохраняем параметры последней отрисовки для tooltip
+-  let lastDraw={PL:0,PR:0,PT:0,PB:0,PW:0,PH:0,N:0,tMn:0,tMx:0,CW:0,CH:0};
+-  // Индекс точки под курсором (-1 — нет), для подсветки на графике
+-  let hoverIdx=-1;
++  // devs: [{id,name,color,segs:[{s,e,open}]}] — отрезки «устройство включено» (время unix, e — конец; open — включено до сих пор)
++  let data={step:60,times:[],temp:[],hum:[],devs:[]};
++  // Параметры последней отрисовки: нужны tooltip'у и поиску отрезка под курсором
++  let lastDraw={N:0,PL:0,PW:0,PT:0,PH:0,CW:0,CH:0,laneH:0,laneGap:0,lanes:[]};
++  // Индекс точки под курсором (-1 — нет) и отрезок устройства под курсором ({di,si}), для подсветки на графике
++  let hoverIdx=-1,hoverSeg=null;
++  const escHtml=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+   function hideTip(){
+     tip.style.display='none';
+-    if(hoverIdx!==-1){hoverIdx=-1;draw();}
++    if(hoverIdx!==-1||hoverSeg){hoverIdx=-1;hoverSeg=null;draw();}
+   }
++  // Скруглённый прямоугольник (ctx.roundRect есть не во всех браузерах)
++  function rr(x,y,w,h,r){
++    r=Math.max(0,Math.min(r,w/2,h/2));
++    ctx.beginPath();ctx.moveTo(x+r,y);
++    ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);
++    ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();
++  }
++  function fmtFull(ts){
++    const d=new Date(ts*1000);
++    return p2(d.getDate())+'.'+p2(d.getMonth()+1)+'.'+d.getFullYear()+' '+p2(d.getHours())+':'+p2(d.getMinutes())+':'+p2(d.getSeconds());
++  }
++  const shortName=s=>s.length>24?s.slice(0,23)+'…':s;
+ 
+   function resize(){
+     // Размер битмапа берём от реального CSS-размера canvas (а не контейнера),
+@@ -162,23 +176,68 @@ function showToast(msg, type = 'error') {
+     const CW=cv.width/DPR,CH=cv.height/DPR;
+     ctx.setTransform(DPR,0,0,DPR,0,0);
+     ctx.clearRect(0,0,CW,CH);
++    lastDraw={N:0,PL:0,PW:0,PT:0,PH:0,CW:CW,CH:CH,laneH:0,laneGap:0,lanes:[]};   // пока ничего не нарисовано — tooltip не должен брать старые данные
+     const TMS=data.times||[],TMP=data.temp||[],HUM=data.hum||[],N=TMS.length;
+     if(N<2){
+       ctx.fillStyle='#475569';ctx.font='26px system-ui';ctx.textAlign='center';
+       ctx.fillText('Накапливаю данные… (нужно минимум 2 точки)',CW/2,CH/2);
+       return;
+     }
+-    const PL=64,PR=64,PT=14,PB=50;
+-    const PW=CW-PL-PR,PH=CH-PT-PB;
+     const vT=TMP.filter(v=>v!==null&&!isNaN(v));
+     if(!vT.length)return;
+     const tMn=Math.min(...vT)-1,tMx=Math.max(...vT)+1;
+-    lastDraw={PL,PR,PT,PB,PW,PH,N,tMn,tMx,CW,CH};
++    const devs=data.devs||[];
++
++    // ── Раскладка. Сверху вниз: график, дорожки устройств, подписи оси X, легенда ──
++    const PL=64,PR=64,PT=14;
++    ctx.font='18px system-ui';
++    // Легенда: температура, влажность и по одному элементу на устройство; при нехватке ширины переносится на новую строку
++    const legend=[{t:'line',c:'#fb923c',tc:'#fb923c',label:'Температура'},{t:'line',c:'#38bdf8',tc:'#38bdf8',label:'Влажность'}];
++    devs.forEach(d=>legend.push({t:'bar',c:d.color,tc:'#cbd5e1',label:shortName(d.name)}));
++    let lgX=0,lgRows=1;
++    const lgMax=CW-PL-10;
++    legend.forEach(it=>{
++      it.w=23+ctx.measureText(it.label).width+26;
++      if(lgX+it.w>lgMax&&lgX>0){lgRows++;lgX=0;}
++      it.x=lgX;it.r=lgRows-1;lgX+=it.w;
++    });
++    // Дорожки: у каждого устройства своя строка, поэтому отрезки разных устройств никогда не пересекаются.
++    // Если устройств много, дорожки сжимаются (не выше ~28% высоты холста)
++    const nL=devs.length;
++    let laneH=11,laneGap=5;
++    const maxBand=Math.max(40,CH*0.28);
++    if(nL&&nL*(laneH+laneGap)>maxBand){laneH=Math.max(4,Math.floor(maxBand/nL)-2);laneGap=2;}
++    const band=nL?nL*(laneH+laneGap)+4:0;
++    const PB=band+26+24*lgRows;
++    const PW=CW-PL-PR,PH=Math.max(40,CH-PT-PB);
++    const laneY0=PT+PH+4;
++    const t0=TMS[0],t1=TMS[N-1];
+ 
+     const xOf=i=>PL+(i/(N-1))*PW;
++    const xT=t=>PL+(t-t0)/(t1-t0)*PW;
+     const yT=v=>PT+PH-((v-tMn)/(tMx-tMn))*PH;
+     const yH=v=>PT+PH-(v/100)*PH;
+ 
++    // Геометрия отрезков (используется и для рисования, и для поиска под курсором)
++    const lanes=[];
++    devs.forEach((d,di)=>{
++      const L={k:di,d:d,y:laneY0+di*(laneH+laneGap),segs:[]};
++      d.segs.forEach((sg,si)=>{
++        if(sg.e<=t0||sg.s>sg.e)return;                 // целиком левее графика
++        let x1=xT(Math.max(sg.s,t0)),x2=xT(Math.min(sg.e,t1));
++        if(sg.s>=t1)x1=x2=PL+PW;                       // начался после последней точки — метка у правого края
++        if(x2<x1)x2=x1;
++        if(x2-x1<4){                                   // минимальная ширина: короткий отрезок должен быть виден и доступен курсору
++          const m=(x1+x2)/2;x1=m-2;x2=m+2;
++          if(x2>PL+PW){x2=PL+PW;x1=x2-4;}
++          if(x1<PL){x1=PL;x2=PL+4;}
++        }
++        L.segs.push({si:si,sg:sg,x1:x1,x2:x2});
++      });
++      lanes.push(L);
++    });
++    lastDraw={N,PL,PW,PT,PH,CW,CH,laneH,laneGap,lanes};
++
+     // Сетка
+     ctx.strokeStyle='#334155';ctx.lineWidth=0.5;
+     for(let g=0;g<=4;g++){const y=PT+(g/4)*PH;ctx.beginPath();ctx.moveTo(PL,y);ctx.lineTo(PL+PW,y);ctx.stroke();}
+@@ -187,13 +246,13 @@ function showToast(msg, type = 'error') {
+     ctx.save();
+     ctx.font='16px system-ui';ctx.textAlign='left';
+     for(let i=1;i<N;i++){
+-      const t0=TMS[i-1],t1=TMS[i];
+-      if(t1<=t0)continue;
+-      const a=new Date(t0*1000);
+-      let m=new Date(a.getFullYear(),a.getMonth(),a.getDate()+1); // ближайшая полночь после t0
+-      while(m.getTime()/1000<=t1){
++      const ta=TMS[i-1],tb=TMS[i];
++      if(tb<=ta)continue;
++      const a=new Date(ta*1000);
++      let m=new Date(a.getFullYear(),a.getMonth(),a.getDate()+1); // ближайшая полночь после ta
++      while(m.getTime()/1000<=tb){
+         const tm=m.getTime()/1000;
+-        const x=xOf(i-1)+(tm-t0)/(t1-t0)*(xOf(i)-xOf(i-1));
++        const x=xOf(i-1)+(tm-ta)/(tb-ta)*(xOf(i)-xOf(i-1));
+         const isWeek=m.getDay()===1; // понедельник
+         ctx.beginPath();
+         if(isWeek){ctx.setLineDash([]);ctx.strokeStyle='#94a3b8';ctx.lineWidth=1.5;}
+@@ -238,7 +297,7 @@ function showToast(msg, type = 'error') {
+     const lw=ctx.measureText(formatTime(TMS[N-1])).width+24;
+     const maxL=Math.max(2,Math.floor(PW/lw));
+     const st=Math.max(1,Math.ceil((N-1)/(maxL-1)));
+-    for(let i=N-1;i>=0;i-=st)ctx.fillText(formatTime(TMS[i]),xOf(i),PT+PH+26);
++    for(let i=N-1;i>=0;i-=st)ctx.fillText(formatTime(TMS[i]),xOf(i),PT+PH+band+26);
+ 
+     // Линия температуры
+     ctx.strokeStyle='#fb923c';ctx.lineWidth=2.5;ctx.lineJoin='round';
+@@ -295,57 +354,120 @@ function showToast(msg, type = 'error') {
+       ctx.restore();
+     }
+ 
++    // Дорожки устройств: серая «рельса» на всю ширину и цветные отрезки поверх неё
++    ctx.save();
++    lanes.forEach(L=>{
++      ctx.fillStyle='rgba(148,163,184,0.10)';rr(PL,L.y,PW,laneH,laneH/2);ctx.fill();
++      L.segs.forEach(g=>{
++        ctx.fillStyle=L.d.color;rr(g.x1,L.y,g.x2-g.x1,laneH,laneH/2);ctx.fill();
++        if(hoverSeg&&hoverSeg.di===L.k&&hoverSeg.si===g.si){ctx.strokeStyle='#f8fafc';ctx.lineWidth=1.5;ctx.stroke();}
++      });
++    });
++    ctx.restore();
++
+     // Легенда
+-    const lx=PL,ly=CH-12;
+-    ctx.lineWidth=2.5;
+-    ctx.strokeStyle='#fb923c';ctx.beginPath();ctx.moveTo(lx,ly);ctx.lineTo(lx+20,ly);ctx.stroke();
+-    ctx.fillStyle='#fb923c';ctx.textAlign='left';ctx.font='18px system-ui';ctx.fillText('Температура',lx+23,ly+6);
+-    ctx.strokeStyle='#38bdf8';ctx.beginPath();ctx.moveTo(lx+150,ly);ctx.lineTo(lx+170,ly);ctx.stroke();
+-    ctx.fillStyle='#38bdf8';ctx.fillText('Влажность',lx+173,ly+6);
++    ctx.font='18px system-ui';ctx.textAlign='left';
++    legend.forEach(it=>{
++      const cy=CH-12-(lgRows-1-it.r)*24,x=PL+it.x;
++      if(it.t==='line'){
++        ctx.lineWidth=2.5;ctx.strokeStyle=it.c;ctx.beginPath();ctx.moveTo(x,cy);ctx.lineTo(x+20,cy);ctx.stroke();
++      }else{
++        ctx.fillStyle=it.c;rr(x,cy-5,20,10,5);ctx.fill();
++      }
++      ctx.fillStyle=it.tc;ctx.fillText(it.label,x+23,cy+6);
++    });
+   }
+ 
+   // ── Tooltip при наведении ──────────────────────────────
++  function placeTip(px,py,rect){
++    // Позиционируем рядом с курсором, не выходя за края
++    tip.style.display='block';
++    const bw=tip.offsetWidth||110,bh=tip.offsetHeight||60;
++    const cw=rect.width;
++    // #tip позиционируется относительно .chart-box, поэтому добавляем смещение canvas внутри него
++    let tx=px+14,ty=py-bh-8;
++    if(tx+bw>cw)tx=px-bw-14;
++    if(tx<0)tx=0;
++    if(ty<0)ty=py+14;
++    tx+=cv.offsetLeft;ty+=cv.offsetTop;
++    tip.style.left=tx+'px';tip.style.top=ty+'px';
++  }
++
++  function segTipHtml(d,sg){
++    return '<b><span style="color:'+d.color+'">●</span> Устройство «'+escHtml(d.name)+'» включено</b><br>'
++      +'с '+fmtFull(sg.s)+'<br>'
++      +(sg.open?'включено до сих пор':'до '+fmtFull(sg.e))+'<br>'
++      +'длительность: '+fmtDur(sg.e-sg.s);
++  }
++
+   cv.addEventListener('mousemove',function(e){
+-    const {PL,PW,PT,PH,N}=lastDraw;
+-    if(N<2){hideTip();return;}
++    const L=lastDraw;
++    if(L.N<2){hideTip();return;}
+     const rect=cv.getBoundingClientRect();
+     const px=e.clientX-rect.left;   // позиция мыши в CSS-пикселях canvas
+     const py=e.clientY-rect.top;
+     // Переводим в логические координаты рисования (на случай расхождения CSS-размера и битмапа)
+-    const mx=px*(lastDraw.CW/rect.width);
+-    // Определяем ближайший индекс по X
+-    const frac=(mx-PL)/PW;
++    const mx=px*(L.CW/rect.width),my=py*(L.CH/rect.height);
++
++    // 1) Курсор над отрезком включения устройства
++    let hit=null;
++    const ty=Math.min(2,L.laneGap/2);
++    for(const ln of L.lanes){
++      if(my<ln.y-ty||my>ln.y+L.laneH+ty)continue;
++      for(const g of ln.segs){
++        if(mx>=g.x1-2&&mx<=g.x2+2){hit={di:ln.k,si:g.si,d:ln.d,sg:g.sg};break;}
++      }
++      break;
++    }
++    if(hit){
++      if(!hoverSeg||hoverSeg.di!==hit.di||hoverSeg.si!==hit.si||hoverIdx!==-1){
++        hoverSeg={di:hit.di,si:hit.si};hoverIdx=-1;draw();
++      }
++      tip.innerHTML=segTipHtml(hit.d,hit.sg);
++      placeTip(px,py,rect);
++      return;
++    }
++    if(hoverSeg){hoverSeg=null;draw();}
++
++    // 2) Курсор над графиком — ближайшая точка по X
++    const frac=(mx-L.PL)/L.PW;
+     if(frac<0||frac>1){hideTip();return;}
+-    const idx=Math.round(frac*(N-1));
+-    if(idx<0||idx>=N){hideTip();return;}
++    const idx=Math.round(frac*(L.N-1));
++    if(idx<0||idx>=L.N){hideTip();return;}
+     if(hoverIdx!==idx){hoverIdx=idx;draw();}
+     const T=data.temp[idx],H=data.hum[idx],ts=data.times[idx];
+     const tStr=T!==null&&!isNaN(T)?T.toFixed(1)+' °C':'—';
+     const hStr=H!==null&&!isNaN(H)?H.toFixed(1)+' %':'—';
+-    
++
+     const d=new Date(ts*1000);
+     const dateStr=p2(d.getDate())+'.'+p2(d.getMonth()+1)+'.'+d.getFullYear();
+     const timeStr=p2(d.getHours())+':'+p2(d.getMinutes())+((data.step||60)<60?':'+p2(d.getSeconds()):'');
+-    
+-    tip.innerHTML='<b>'+dateStr+' '+timeStr+'</b><br>🌡 '+tStr+'<br>💧 '+hStr;
+-    // Позиционируем tooltip рядом с курсором, не выходя за края
+-    const bw=tip.offsetWidth||110,bh=tip.offsetHeight||60;
+-    const cw=rect.width,ch=rect.height;
+-    // #tip позиционируется относительно .chart-box, поэтому добавляем смещение canvas внутри него
+-    let tx=px+14,ty=py-bh-8;
+-    if(tx+bw>cw)tx=px-bw-14;
+-    if(ty<0)ty=py+14;
+-    tx+=cv.offsetLeft;ty+=cv.offsetTop;
+-    tip.style.left=tx+'px';tip.style.top=ty+'px';
+-    tip.style.display='block';
++
++    // Какие устройства были включены в интервале этой точки и сколько времени
++    let devHtml='';
++    const we=ts+(data.step||60);
++    (data.devs||[]).forEach(dv=>{
++      let ov=0;
++      dv.segs.forEach(sg=>{ov+=Math.max(0,Math.min(sg.e,we)-Math.max(sg.s,ts));});
++      if(ov>0)devHtml+='<br><span style="color:'+dv.color+'">●</span> '+escHtml(dv.name)+' — включено '+fmtDur(ov);
++    });
++
++    tip.innerHTML='<b>'+dateStr+' '+timeStr+'</b><br>🌡 '+tStr+'<br>💧 '+hStr+devHtml;
++    placeTip(px,py,rect);
+   });
+   cv.addEventListener('mouseleave',hideTip);
+ 
+-  // c = {step, last, temp[], hum[]}: время i-й точки восстанавливаем от последней, окна идут строго с шагом step
+-  window._chartUpdate=function(c){
++  // c = {step, last, temp[], hum[], devs[]}: время i-й точки восстанавливаем от последней, окна идут строго с шагом step.
++  // now — текущее время устройства: конец отрезка у устройства, которое включено до сих пор
++  window._chartUpdate=function(c,now){
+     const n=(c.temp||[]).length,times=new Array(n);
+     for(let i=0;i<n;i++)times[i]=c.last-(n-1-i)*c.step;
+-    data={step:c.step,times:times,temp:c.temp||[],hum:c.hum||[]};
++    const devs=(c.devs||[]).map(d=>({
++      id:d.id,name:String(d.name),color:/^#[0-9a-f]{6}$/i.test(d.color)?d.color:'#22c55e',
++      segs:(d.seg||[]).map(s=>({s:s[0],e:s[1]===0?Math.max(now,s[0]):s[1],open:s[1]===0}))
++    })).filter(d=>d.segs.length);
++    data={step:c.step,times:times,temp:c.temp||[],hum:c.hum||[],devs:devs};
++    hoverSeg=null;   // индексы отрезков могли сместиться — подсветка пересчитается при следующем движении мыши
+     draw();
+   };
+   window.addEventListener('resize',resize);
+@@ -479,12 +601,17 @@ function poll() {
+       }
+ 
+       const c = d.chart;
+-      window._chartUpdate(c);
+-      const n = c.temp.length;
+-      document.getElementById('chartTtl').textContent = n > 0
+-        ? 'Температура и влажность — последние ' + fmtDur(n * c.step) + ' · ' + n + ' точ. (среднее за ' + fmtDur(c.step) + ')'
+-        : 'Температура и влажность — среднее за ' + fmtDur(c.step);
+-      pollMs = Math.min(60000, Math.max(5000, c.step * 1000));
++      if (c && Array.isArray(c.temp)) {
++        // Ошибка отрисовки графика не должна выглядеть как потеря связи с устройством
++        try {
++          window._chartUpdate(c, d.unixSec);
++          const n = c.temp.length;
++          document.getElementById('chartTtl').textContent = n > 0
++            ? 'Температура и влажность — последние ' + fmtDur(n * c.step) + ' · ' + n + ' точ. (среднее за ' + fmtDur(c.step) + ')'
++            : 'Температура и влажность — среднее за ' + fmtDur(c.step);
++        } catch (e) { console.error('chart', e); }
++        pollMs = Math.min(60000, Math.max(5000, c.step * 1000));
++      }
+       scheduleNextPoll(pollMs);
+     })
+     .catch(() => {
+@@ -627,6 +754,30 @@ input:focus,select:focus{border-color:#7dd3fc}
+ select option{background:#1e293b}
+ .modal-foot{display:flex;gap:8px;margin-top:18px;justify-content:flex-end}
+ .empty{color:#475569;font-size:.9rem;padding:20px 10px}
++
++/* Устройства: цвет, триггеры */
++.cdot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:8px;vertical-align:-1px;border:1px solid #ffffff33}
++.acts{display:flex;gap:6px;flex-wrap:wrap}
++.trg-cell{font-size:.8rem;color:#94a3b8;line-height:1.5}
++.modal-wide{width:620px;max-height:92vh;overflow-y:auto}
++.color-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
++input[type=color]{width:46px;height:34px;padding:2px;background:#0f172a;border:1px solid #334155;border-radius:7px;cursor:pointer}
++.swatches{display:flex;gap:6px;flex-wrap:wrap}
++.sw{width:22px;height:22px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0}
++.sw:hover{border-color:#e2e8f0}
++.trg-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:18px;border-top:1px solid #334155;padding-top:14px}
++.trg-head h4{color:#7dd3fc;font-size:.9rem}
++.trg-head .hint{margin-top:0}
++.trg-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:8px;margin-top:8px}
++.trg-row select,.trg-row input[type=number],.trg-row input[type=time]{width:auto;padding:5px 8px;font-size:.85rem}
++.trg-row input[type=number]{width:88px}
++input[type=time]{background:#0f172a;border:1px solid #334155;border-radius:7px;color:#e2e8f0;outline:none;color-scheme:dark}
++.t-unit{font-size:.85rem;color:#94a3b8}
++.days{display:flex;gap:4px;flex-wrap:wrap}
++.day{padding:3px 7px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#94a3b8;font-size:.75rem;cursor:pointer}
++.day.on{background:#2563eb;border-color:#2563eb;color:#fff}
++.trg-del{margin-left:auto}
++button:disabled{opacity:.5;cursor:not-allowed}
+ </style>
+ </head>
+ <body>
+@@ -647,7 +798,7 @@ select option{background:#1e293b}
+ <!-- Вкладка: Устройства -->
+ <div id="tab-devices" class="tab-content active">
+   <table id="tbl">
+-    <thead><tr><th>Название</th><th>GPIO</th><th>Статус</th><th>Действия</th></tr></thead>
++    <thead><tr><th>Название</th><th>GPIO</th><th>Статус</th><th>Триггеры</th><th>Действия</th></tr></thead>
+     <tbody id="tbody"></tbody>
+   </table>
+ </div>
+@@ -921,21 +1072,40 @@ select option{background:#1e293b}
+ 
+ <!-- Модалка добавления/редактирования -->
+ <div class="overlay" id="modal">
+-  <div class="modal">
++  <div class="modal modal-wide">
+     <h3 id="mTitle">Добавить устройство</h3>
+     <input type="hidden" id="mId" value="-1">
+-    <label>Название</label>
++    <label for="mName">Название</label>
+     <input type="text" id="mName" maxlength="31" placeholder="Реле 1">
+-    <label>GPIO пин</label>
+-    <input type="number" id="mPin" min="0" max="21" placeholder="5">
+-    <label>Состояние</label>
+-    <select id="mState">
+-      <option value="0">Выкл</option>
+-      <option value="1">Вкл</option>
+-    </select>
++    <div class="sett-row" style="margin-top:12px">
++      <div><label for="mPin">GPIO пин</label><input type="number" id="mPin" min="0" max="21" placeholder="5"></div>
++      <div id="mStateWrap">
++        <label for="mState">Начальное состояние</label>
++        <select id="mState">
++          <option value="0">Выкл</option>
++          <option value="1">Вкл</option>
++        </select>
++      </div>
++    </div>
++    <label for="mColor" style="margin-top:12px">Цвет линии устройства на графике</label>
++    <div class="color-row">
++      <input type="color" id="mColor" value="#22c55e">
++      <div class="swatches" id="mSwatches"></div>
++    </div>
++    <div class="trg-head">
++      <h4>Триггеры</h4>
++      <span class="hint" id="mTime"></span>
++    </div>
++    <div id="mTrg"></div>
++    <div style="margin-top:10px"><button type="button" class="btn btn-sec btn-sm" id="mAddTrg" onclick="addTrg()">+ Добавить триггер</button></div>
++    <div class="hint" style="margin-top:8px">
++      Триггер по температуре или влажности срабатывает в момент, когда условие становится выполненным, — ручное
++      переключение не перебивается на каждом замере. Повторно он сработает, когда значение отойдёт от порога
++      (на 0.5 °C или 2 %) и затем снова его достигнет. При сбое датчика реле остаются в текущем состоянии.
++    </div>
+     <div class="modal-foot">
+       <button class="btn btn-sec" onclick="closeModal()">Отмена</button>
+-      <button class="btn btn-pri" onclick="saveDevice()">Сохранить</button>
++      <button class="btn btn-pri" id="mSave" onclick="saveDevice()">Сохранить</button>
+     </div>
+     <div id="mErr" style="color:#ef4444;font-size:.8rem;margin-top:8px"></div>
+   </div>
+@@ -943,49 +1113,151 @@ select option{background:#1e293b}
+ 
+ <script>
+ let devices=[];
++let devInfo={time:'',tz:0,maxTrig:8};
++const PALETTE=['#22c55e','#a855f7','#f43f5e','#eab308','#14b8a6','#ec4899','#84cc16','#818cf8'];
++const DAY_NAMES=['Вс','Пн','Вт','Ср','Чт','Пт','Сб'];   // индекс = tm_wday устройства (0 — воскресенье)
++const DAY_ORDER=[1,2,3,4,5,6,0];                          // порядок кнопок в форме: Пн … Вс
+ 
+ function load(){
+-  fetch('/api/devices').then(r=>r.json()).then(d=>{devices=d;render();})
+-    .catch(()=>{});
++  return fetch('/api/devices').then(r=>{
++    if(r.status===403){location.href='/login';return null;}
++    return r.ok?r.json():null;       // 503 (устройство занято) — оставляем прежний список
++  }).then(j=>{
++    if(!j)return;
++    devInfo={time:j.time||'',tz:j.tz||0,maxTrig:j.maxTrig||8};
++    devices=j.devices||[];
++    render();
++  }).catch(()=>{});
++}
++
++// ── Текстовое описание триггера ───────────────────────────
++function hhmm(v){return String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0');}
++function daysText(m){
++  if(m===127)return 'каждый день';
++  if(m===62)return 'по будням';
++  if(m===65)return 'по выходным';
++  return DAY_ORDER.filter(d=>m&(1<<d)).map(d=>DAY_NAMES[d]).join(', ');
++}
++function trigText(t){
++  const act=t.a?'Включить':'Выключить';
++  if(t.k===3)return act+' в '+hhmm(t.v)+', '+daysText(t.d);
++  return act+', когда '+(t.k===1?'температура':'влажность')+(t.c?' ≥ ':' ≤ ')+(t.v/10).toFixed(1)+(t.k===1?' °C':' %');
++}
++function tzText(sec){
++  const sign=sec<0?'-':'+',a=Math.abs(sec),h=Math.floor(a/3600),m=Math.floor(a%3600/60);
++  return 'UTC'+sign+h+(m?':'+String(m).padStart(2,'0'):'');
+ }
+ 
+ function render(){
+   const tb=document.getElementById('tbody');
+   if(!devices.length){
+-    tb.innerHTML='<tr><td colspan="4" class="empty">Устройств пока нет. Нажмите «+ Добавить».</td></tr>';
++    tb.innerHTML='<tr><td colspan="5" class="empty">Устройств пока нет. Нажмите «+ Добавить».</td></tr>';
+     return;
+   }
+   tb.innerHTML=devices.map(d=>`
+     <tr>
+-      <td>${esc(d.name)}</td>
++      <td><span class="cdot" style="background:${esc(d.color)}"></span>${esc(d.name)}</td>
+       <td>GPIO ${d.pin}</td>
+       <td><span class="badge ${d.state?'badge-on':'badge-off'}">${d.state?'Вкл':'Выкл'}</span></td>
+-      <td style="display:flex;gap:6px;flex-wrap:wrap">
++      <td class="trg-cell">${d.trg&&d.trg.length?d.trg.map(t=>esc(trigText(t))).join('<br>'):'—'}</td>
++      <td><div class="acts">
+         <button class="btn btn-sec btn-sm" onclick="toggleDev(${d.id})">${d.state?'Выключить':'Включить'}</button>
+         <button class="btn btn-sec btn-sm" onclick="editDev(${d.id})">Изменить</button>
+         <button class="btn btn-dan btn-sm" onclick="deleteDev(${d.id})">Удалить</button>
+-      </td>
++      </div></td>
+     </tr>`).join('');
+ }
+ 
+-function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
++function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
++
++// ── Редактор триггеров в модалке ──────────────────────────
++// Источник истины — сами поля формы (readTrg); при добавлении, удалении и смене типа строки перерисовываются из прочитанного.
++function defTrg(k,a){
++  if(k===1)return {k:1,a:a,c:1,v:250,d:0};      // температура ≥ 25.0
++  if(k===2)return {k:2,a:a,c:0,v:400,d:0};      // влажность ≤ 40.0
++  return {k:3,a:a,c:0,v:480,d:127};             // 08:00 каждый день
++}
++function trgRowHtml(t,i){
++  const sel=(v,cur)=>v===cur?' selected':'';
++  let h='<div class="trg-row" data-i="'+i+'">'
++    +'<select class="t-act" aria-label="Действие"><option value="1"'+sel(1,t.a)+'>Включить</option><option value="0"'+sel(0,t.a)+'>Выключить</option></select>'
++    +'<select class="t-kind" aria-label="Тип условия" onchange="trgKind('+i+',this.value)">'
++    +'<option value="1"'+sel(1,t.k)+'>при температуре</option><option value="2"'+sel(2,t.k)+'>при влажности</option><option value="3"'+sel(3,t.k)+'>по времени</option></select>';
++  if(t.k===3){
++    const tv=(t.v>=0&&t.v<=1439)?hhmm(t.v):'';
++    h+='<input type="time" class="t-time" value="'+tv+'" aria-label="Время">'
++      +'<div class="days">'+DAY_ORDER.map(d=>'<button type="button" class="day'+((t.d&(1<<d))?' on':'')+'" data-d="'+d+'" onclick="this.classList.toggle(\'on\')">'+DAY_NAMES[d]+'</button>').join('')+'</div>';
++  }else{
++    const val=isNaN(t.v)?'':(t.v/10).toFixed(1);
++    h+='<select class="t-cmp" aria-label="Условие"><option value="0"'+sel(0,t.c)+'>≤ упала до</option><option value="1"'+sel(1,t.c)+'>≥ поднялась до</option></select>'
++      +'<input type="number" class="t-val" step="0.1" value="'+val+'" aria-label="Порог">'
++      +'<span class="t-unit">'+(t.k===1?'°C':'%')+'</span>';
++  }
++  return h+'<button type="button" class="btn btn-dan btn-sm trg-del" onclick="delTrg('+i+')" aria-label="Удалить триггер">×</button></div>';
++}
++function renderTrg(list){
++  document.getElementById('mTrg').innerHTML=list.length?list.map(trgRowHtml).join(''):'<div class="hint" style="margin-top:8px">Триггеров нет — устройство управляется только вручную.</div>';
++  document.getElementById('mAddTrg').disabled=list.length>=devInfo.maxTrig;
++}
++function readTrg(){
++  return Array.from(document.querySelectorAll('#mTrg .trg-row')).map(r=>{
++    const k=parseInt(r.querySelector('.t-kind').value,10),a=parseInt(r.querySelector('.t-act').value,10);
++    if(k===3){
++      const m=/^(\d{1,2}):(\d{2})$/.exec(r.querySelector('.t-time').value);
++      let d=0;r.querySelectorAll('.day.on').forEach(el=>{d|=1<<parseInt(el.dataset.d,10);});
++      return {k:3,a:a,c:0,v:m?parseInt(m[1],10)*60+parseInt(m[2],10):NaN,d:d};
++    }
++    const raw=parseFloat(r.querySelector('.t-val').value);
++    return {k:k,a:a,c:parseInt(r.querySelector('.t-cmp').value,10),v:isNaN(raw)?NaN:Math.round(raw*10),d:0};
++  });
++}
++function addTrg(){
++  const l=readTrg();
++  if(l.length>=devInfo.maxTrig)return;
++  l.push(defTrg(l.length&&l[l.length-1].k===1?2:1,1));
++  renderTrg(l);
++}
++function delTrg(i){const l=readTrg();l.splice(i,1);renderTrg(l);}
++function trgKind(i,k){const l=readTrg();l[i]=defTrg(parseInt(k,10),l[i].a);renderTrg(l);}
++function validateTrg(l){
++  for(let i=0;i<l.length;i++){
++    const t=l[i],n='Триггер '+(i+1)+': ';
++    if(isNaN(t.v))return n+(t.k===3?'укажите время':'укажите число');
++    if(t.k===1&&(t.v<-400||t.v>800))return n+'температура от -40 до 80 °C';
++    if(t.k===2&&(t.v<0||t.v>1000))return n+'влажность от 0 до 100 %';
++    if(t.k===3&&t.d===0)return n+'выберите хотя бы один день недели';
++  }
++  return null;
++}
+ 
+ function openModal(id){
+   document.getElementById('mErr').textContent='';
+-  if(id==null){
++  document.getElementById('mSave').disabled=false;
++  const isNew=(id==null);
++  document.getElementById('mStateWrap').style.display=isNew?'':'none';   // у существующего устройства состояние меняет кнопка в списке
++  let list=[];
++  if(isNew){
+     document.getElementById('mTitle').textContent='Добавить устройство';
+     document.getElementById('mId').value='-1';
+     document.getElementById('mName').value='';
+     document.getElementById('mPin').value='';
+     document.getElementById('mState').value='0';
++    const used=devices.map(d=>d.color.toLowerCase());
++    document.getElementById('mColor').value=PALETTE.find(c=>!used.includes(c))||PALETTE[devices.length%PALETTE.length];
+   } else {
+     const d=devices.find(x=>x.id===id);if(!d)return;
+     document.getElementById('mTitle').textContent='Изменить устройство';
+     document.getElementById('mId').value=d.id;
+     document.getElementById('mName').value=d.name;
+     document.getElementById('mPin').value=d.pin;
+-    document.getElementById('mState').value=d.state?'1':'0';
++    document.getElementById('mColor').value=d.color;
++    list=(d.trg||[]).map(t=>({k:t.k,a:t.a,c:t.c,v:t.v,d:t.d}));
+   }
++  document.getElementById('mSwatches').innerHTML=PALETTE.map(c=>'<button type="button" class="sw" style="background:'+c+'" title="'+c+'" onclick="document.getElementById(\'mColor\').value=\''+c+'\'"></button>').join('');
++  document.getElementById('mTime').textContent=devInfo.time
++    ?'Время срабатывания — по часам устройства: сейчас '+devInfo.time+' ('+tzText(devInfo.tz)+')'
++    :'Часы устройства ещё не синхронизированы — триггеры по времени не сработают';
++  renderTrg(list);
+   document.getElementById('modal').classList.add('open');
+   setTimeout(()=>document.getElementById('mName').focus(),50);
+ }
+@@ -993,36 +1265,60 @@ function closeModal(){document.getElementById('modal').classList.remove('open');
+ 
+ function editDev(id){openModal(id);}
+ 
++// POST с обработкой истёкшей сессии; возвращает разобранный JSON
++function postForm(url,body){
++  return fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body}).then(r=>{
++    if(r.status===403){location.href='/login';throw new Error('Сессия истекла, войдите заново');}
++    return r.json();
++  });
++}
++
+ function saveDevice(){
+-  const id=parseInt(document.getElementById('mId').value);
++  const err=document.getElementById('mErr');
++  const id=parseInt(document.getElementById('mId').value,10);
+   const name=document.getElementById('mName').value.trim();
+-  const pin=parseInt(document.getElementById('mPin').value);
+-  const state=document.getElementById('mState').value==='1';
+-  if(!name){document.getElementById('mErr').textContent='Введите название';return;}
+-  if(isNaN(pin)||pin<0||pin>21){document.getElementById('mErr').textContent='GPIO должен быть 0–21';return;}
+-  const body=`id=${id}&name=${encodeURIComponent(name)}&pin=${pin}&state=${state?1:0}`;
+-  fetch('/api/device/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body})
+-    .then(r=>r.json()).then(d=>{
+-      if(d.ok){closeModal();load();}
+-      else document.getElementById('mErr').textContent=d.err||'Ошибка';
+-    }).catch(()=>document.getElementById('mErr').textContent='Ошибка соединения');
++  const pinStr=document.getElementById('mPin').value.trim();
++  const pin=parseInt(pinStr,10);
++  const color=document.getElementById('mColor').value;
++  err.textContent='';
++  if(!name){err.textContent='Введите название';return;}
++  if(new TextEncoder().encode(name).length>31){err.textContent='Название слишком длинное: максимум 31 байт (русская буква занимает 2 байта)';return;}
++  if(!/^\d{1,2}$/.test(pinStr)||pin<0||pin>21){err.textContent='GPIO должен быть числом 0–21';return;}
++  if(!/^#[0-9a-fA-F]{6}$/.test(color)){err.textContent='Выберите цвет линии устройства';return;}
++  const list=readTrg();
++  const terr=validateTrg(list);
++  if(terr){err.textContent=terr;return;}
++
++  const p=new URLSearchParams({id:id,name:name,pin:pin,color:color.slice(1),
++    trg:list.map(t=>[t.k,t.a,t.k===3?0:t.c,t.v,t.k===3?t.d:0].join(',')).join(';')});
++  if(id<0)p.set('state',document.getElementById('mState').value);
++  const btn=document.getElementById('mSave');
++  btn.disabled=true;   // защита от двойного клика: иначе создались бы два устройства
++  postForm('/api/device/save',p.toString()).then(d=>{
++    if(d.ok){closeModal();load();}
++    else{err.textContent=d.err||'Ошибка';btn.disabled=false;}
++  }).catch(e=>{err.textContent=e.message||'Ошибка соединения';btn.disabled=false;});
+ }
+ 
+ function deleteDev(id){
+-  if(!confirm('Удалить устройство?'))return;
+-  fetch('/api/device/delete',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'id='+id})
+-    .then(r=>r.json()).then(d=>{if(d.ok)load();})
+-    .catch(()=>{});
++  const d=devices.find(x=>x.id===id);
++  if(!confirm('Удалить устройство'+(d?' «'+d.name+'»':'')+'? Выход GPIO будет выключен.'))return;
++  postForm('/api/device/delete','id='+id).then(r=>{if(!r.ok)alert(r.err||'Не удалось удалить');load();}).catch(()=>{});
+ }
+ 
+ function toggleDev(id){
+-  fetch('/api/device/toggle',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'id='+id})
+-    .then(r=>r.json()).then(d=>{if(d.ok)load();})
+-    .catch(()=>{});
++  postForm('/api/device/toggle','id='+id).then(r=>{if(!r.ok)alert(r.err||'Не удалось переключить');load();}).catch(()=>{});
+ }
+ 
+ document.getElementById('modal').addEventListener('click',function(e){if(e.target===this)closeModal();});
+ 
++// Состояние устройств меняют и триггеры — обновляем список, пока открыта вкладка и не редактируется устройство
++setInterval(()=>{
++  if(document.hidden||document.getElementById('modal').classList.contains('open'))return;
++  if(!document.getElementById('tab-devices').classList.contains('active'))return;
++  load();
++},5000);
++
+ function loadConfig() {
+   const currentSize = localStorage.getItem('fontSize') || '16';
+   document.getElementById('setfontSize').value = currentSize;

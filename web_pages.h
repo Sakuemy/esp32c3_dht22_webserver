@@ -138,15 +138,29 @@ function showToast(msg, type = 'error') {
 (function(){
   const cv=document.getElementById('chart'),ctx=cv.getContext('2d'),tip=document.getElementById('tip');
   const DPR=window.devicePixelRatio||1;
-  let data={step:60,times:[],temp:[],hum:[]};
-  // Сохраняем параметры последней отрисовки для tooltip
-  let lastDraw={PL:0,PR:0,PT:0,PB:0,PW:0,PH:0,N:0,tMn:0,tMx:0,CW:0,CH:0};
-  // Индекс точки под курсором (-1 — нет), для подсветки на графике
-  let hoverIdx=-1;
+  // devs: [{id,name,color,segs:[{s,e,open}]}] — отрезки «устройство включено» (время unix, e — конец; open — включено до сих пор)
+  let data={step:60,times:[],temp:[],hum:[],devs:[]};
+  // Параметры последней отрисовки: нужны tooltip'у и поиску отрезка под курсором
+  let lastDraw={N:0,PL:0,PW:0,PT:0,PH:0,CW:0,CH:0,laneH:0,laneGap:0,lanes:[]};
+  // Индекс точки под курсором (-1 — нет) и отрезок устройства под курсором ({di,si}), для подсветки на графике
+  let hoverIdx=-1,hoverSeg=null;
+  const escHtml=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   function hideTip(){
     tip.style.display='none';
-    if(hoverIdx!==-1){hoverIdx=-1;draw();}
+    if(hoverIdx!==-1||hoverSeg){hoverIdx=-1;hoverSeg=null;draw();}
   }
+  // Скруглённый прямоугольник (ctx.roundRect есть не во всех браузерах)
+  function rr(x,y,w,h,r){
+    r=Math.max(0,Math.min(r,w/2,h/2));
+    ctx.beginPath();ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();
+  }
+  function fmtFull(ts){
+    const d=new Date(ts*1000);
+    return p2(d.getDate())+'.'+p2(d.getMonth()+1)+'.'+d.getFullYear()+' '+p2(d.getHours())+':'+p2(d.getMinutes())+':'+p2(d.getSeconds());
+  }
+  const shortName=s=>s.length>24?s.slice(0,23)+'…':s;
 
   function resize(){
     // Размер битмапа берём от реального CSS-размера canvas (а не контейнера),
@@ -162,22 +176,67 @@ function showToast(msg, type = 'error') {
     const CW=cv.width/DPR,CH=cv.height/DPR;
     ctx.setTransform(DPR,0,0,DPR,0,0);
     ctx.clearRect(0,0,CW,CH);
+    lastDraw={N:0,PL:0,PW:0,PT:0,PH:0,CW:CW,CH:CH,laneH:0,laneGap:0,lanes:[]};   // пока ничего не нарисовано — tooltip не должен брать старые данные
     const TMS=data.times||[],TMP=data.temp||[],HUM=data.hum||[],N=TMS.length;
     if(N<2){
       ctx.fillStyle='#475569';ctx.font='26px system-ui';ctx.textAlign='center';
       ctx.fillText('Накапливаю данные… (нужно минимум 2 точки)',CW/2,CH/2);
       return;
     }
-    const PL=64,PR=64,PT=14,PB=50;
-    const PW=CW-PL-PR,PH=CH-PT-PB;
     const vT=TMP.filter(v=>v!==null&&!isNaN(v));
     if(!vT.length)return;
     const tMn=Math.min(...vT)-1,tMx=Math.max(...vT)+1;
-    lastDraw={PL,PR,PT,PB,PW,PH,N,tMn,tMx,CW,CH};
+    const devs=data.devs||[];
+
+    // ── Раскладка. Сверху вниз: график, дорожки устройств, подписи оси X, легенда ──
+    const PL=64,PR=64,PT=14;
+    ctx.font='18px system-ui';
+    // Легенда: температура, влажность и по одному элементу на устройство; при нехватке ширины переносится на новую строку
+    const legend=[{t:'line',c:'#fb923c',tc:'#fb923c',label:'Температура'},{t:'line',c:'#38bdf8',tc:'#38bdf8',label:'Влажность'}];
+    devs.forEach(d=>legend.push({t:'bar',c:d.color,tc:'#cbd5e1',label:shortName(d.name)}));
+    let lgX=0,lgRows=1;
+    const lgMax=CW-PL-10;
+    legend.forEach(it=>{
+      it.w=23+ctx.measureText(it.label).width+26;
+      if(lgX+it.w>lgMax&&lgX>0){lgRows++;lgX=0;}
+      it.x=lgX;it.r=lgRows-1;lgX+=it.w;
+    });
+    // Дорожки: у каждого устройства своя строка, поэтому отрезки разных устройств никогда не пересекаются.
+    // Если устройств много, дорожки сжимаются (не выше ~28% высоты холста)
+    const nL=devs.length;
+    let laneH=11,laneGap=5;
+    const maxBand=Math.max(40,CH*0.28);
+    if(nL&&nL*(laneH+laneGap)>maxBand){laneH=Math.max(4,Math.floor(maxBand/nL)-2);laneGap=2;}
+    const band=nL?nL*(laneH+laneGap)+4:0;
+    const PB=band+26+24*lgRows;
+    const PW=CW-PL-PR,PH=Math.max(40,CH-PT-PB);
+    const laneY0=PT+PH+4;
+    const t0=TMS[0],t1=TMS[N-1];
 
     const xOf=i=>PL+(i/(N-1))*PW;
+    const xT=t=>PL+(t-t0)/(t1-t0)*PW;
     const yT=v=>PT+PH-((v-tMn)/(tMx-tMn))*PH;
     const yH=v=>PT+PH-(v/100)*PH;
+
+    // Геометрия отрезков (используется и для рисования, и для поиска под курсором)
+    const lanes=[];
+    devs.forEach((d,di)=>{
+      const L={k:di,d:d,y:laneY0+di*(laneH+laneGap),segs:[]};
+      d.segs.forEach((sg,si)=>{
+        if(sg.e<=t0||sg.s>sg.e)return;                 // целиком левее графика
+        let x1=xT(Math.max(sg.s,t0)),x2=xT(Math.min(sg.e,t1));
+        if(sg.s>=t1)x1=x2=PL+PW;                       // начался после последней точки — метка у правого края
+        if(x2<x1)x2=x1;
+        if(x2-x1<4){                                   // минимальная ширина: короткий отрезок должен быть виден и доступен курсору
+          const m=(x1+x2)/2;x1=m-2;x2=m+2;
+          if(x2>PL+PW){x2=PL+PW;x1=x2-4;}
+          if(x1<PL){x1=PL;x2=PL+4;}
+        }
+        L.segs.push({si:si,sg:sg,x1:x1,x2:x2});
+      });
+      lanes.push(L);
+    });
+    lastDraw={N,PL,PW,PT,PH,CW,CH,laneH,laneGap,lanes};
 
     // Сетка
     ctx.strokeStyle='#334155';ctx.lineWidth=0.5;
@@ -187,13 +246,13 @@ function showToast(msg, type = 'error') {
     ctx.save();
     ctx.font='16px system-ui';ctx.textAlign='left';
     for(let i=1;i<N;i++){
-      const t0=TMS[i-1],t1=TMS[i];
-      if(t1<=t0)continue;
-      const a=new Date(t0*1000);
-      let m=new Date(a.getFullYear(),a.getMonth(),a.getDate()+1); // ближайшая полночь после t0
-      while(m.getTime()/1000<=t1){
+      const ta=TMS[i-1],tb=TMS[i];
+      if(tb<=ta)continue;
+      const a=new Date(ta*1000);
+      let m=new Date(a.getFullYear(),a.getMonth(),a.getDate()+1); // ближайшая полночь после ta
+      while(m.getTime()/1000<=tb){
         const tm=m.getTime()/1000;
-        const x=xOf(i-1)+(tm-t0)/(t1-t0)*(xOf(i)-xOf(i-1));
+        const x=xOf(i-1)+(tm-ta)/(tb-ta)*(xOf(i)-xOf(i-1));
         const isWeek=m.getDay()===1; // понедельник
         ctx.beginPath();
         if(isWeek){ctx.setLineDash([]);ctx.strokeStyle='#94a3b8';ctx.lineWidth=1.5;}
@@ -238,7 +297,7 @@ function showToast(msg, type = 'error') {
     const lw=ctx.measureText(formatTime(TMS[N-1])).width+24;
     const maxL=Math.max(2,Math.floor(PW/lw));
     const st=Math.max(1,Math.ceil((N-1)/(maxL-1)));
-    for(let i=N-1;i>=0;i-=st)ctx.fillText(formatTime(TMS[i]),xOf(i),PT+PH+26);
+    for(let i=N-1;i>=0;i-=st)ctx.fillText(formatTime(TMS[i]),xOf(i),PT+PH+band+26);
 
     // Линия температуры
     ctx.strokeStyle='#fb923c';ctx.lineWidth=2.5;ctx.lineJoin='round';
@@ -295,57 +354,120 @@ function showToast(msg, type = 'error') {
       ctx.restore();
     }
 
+    // Дорожки устройств: серая «рельса» на всю ширину и цветные отрезки поверх неё
+    ctx.save();
+    lanes.forEach(L=>{
+      ctx.fillStyle='rgba(148,163,184,0.10)';rr(PL,L.y,PW,laneH,laneH/2);ctx.fill();
+      L.segs.forEach(g=>{
+        ctx.fillStyle=L.d.color;rr(g.x1,L.y,g.x2-g.x1,laneH,laneH/2);ctx.fill();
+        if(hoverSeg&&hoverSeg.di===L.k&&hoverSeg.si===g.si){ctx.strokeStyle='#f8fafc';ctx.lineWidth=1.5;ctx.stroke();}
+      });
+    });
+    ctx.restore();
+
     // Легенда
-    const lx=PL,ly=CH-12;
-    ctx.lineWidth=2.5;
-    ctx.strokeStyle='#fb923c';ctx.beginPath();ctx.moveTo(lx,ly);ctx.lineTo(lx+20,ly);ctx.stroke();
-    ctx.fillStyle='#fb923c';ctx.textAlign='left';ctx.font='18px system-ui';ctx.fillText('Температура',lx+23,ly+6);
-    ctx.strokeStyle='#38bdf8';ctx.beginPath();ctx.moveTo(lx+150,ly);ctx.lineTo(lx+170,ly);ctx.stroke();
-    ctx.fillStyle='#38bdf8';ctx.fillText('Влажность',lx+173,ly+6);
+    ctx.font='18px system-ui';ctx.textAlign='left';
+    legend.forEach(it=>{
+      const cy=CH-12-(lgRows-1-it.r)*24,x=PL+it.x;
+      if(it.t==='line'){
+        ctx.lineWidth=2.5;ctx.strokeStyle=it.c;ctx.beginPath();ctx.moveTo(x,cy);ctx.lineTo(x+20,cy);ctx.stroke();
+      }else{
+        ctx.fillStyle=it.c;rr(x,cy-5,20,10,5);ctx.fill();
+      }
+      ctx.fillStyle=it.tc;ctx.fillText(it.label,x+23,cy+6);
+    });
   }
 
   // ── Tooltip при наведении ──────────────────────────────
+  function placeTip(px,py,rect){
+    // Позиционируем рядом с курсором, не выходя за края
+    tip.style.display='block';
+    const bw=tip.offsetWidth||110,bh=tip.offsetHeight||60;
+    const cw=rect.width;
+    // #tip позиционируется относительно .chart-box, поэтому добавляем смещение canvas внутри него
+    let tx=px+14,ty=py-bh-8;
+    if(tx+bw>cw)tx=px-bw-14;
+    if(tx<0)tx=0;
+    if(ty<0)ty=py+14;
+    tx+=cv.offsetLeft;ty+=cv.offsetTop;
+    tip.style.left=tx+'px';tip.style.top=ty+'px';
+  }
+
+  function segTipHtml(d,sg){
+    return '<b><span style="color:'+d.color+'">●</span> Устройство «'+escHtml(d.name)+'» включено</b><br>'
+      +'с '+fmtFull(sg.s)+'<br>'
+      +(sg.open?'включено до сих пор':'до '+fmtFull(sg.e))+'<br>'
+      +'длительность: '+fmtDur(sg.e-sg.s);
+  }
+
   cv.addEventListener('mousemove',function(e){
-    const {PL,PW,PT,PH,N}=lastDraw;
-    if(N<2){hideTip();return;}
+    const L=lastDraw;
+    if(L.N<2){hideTip();return;}
     const rect=cv.getBoundingClientRect();
     const px=e.clientX-rect.left;   // позиция мыши в CSS-пикселях canvas
     const py=e.clientY-rect.top;
     // Переводим в логические координаты рисования (на случай расхождения CSS-размера и битмапа)
-    const mx=px*(lastDraw.CW/rect.width);
-    // Определяем ближайший индекс по X
-    const frac=(mx-PL)/PW;
+    const mx=px*(L.CW/rect.width),my=py*(L.CH/rect.height);
+
+    // 1) Курсор над отрезком включения устройства
+    let hit=null;
+    const ty=Math.min(2,L.laneGap/2);
+    for(const ln of L.lanes){
+      if(my<ln.y-ty||my>ln.y+L.laneH+ty)continue;
+      for(const g of ln.segs){
+        if(mx>=g.x1-2&&mx<=g.x2+2){hit={di:ln.k,si:g.si,d:ln.d,sg:g.sg};break;}
+      }
+      break;
+    }
+    if(hit){
+      if(!hoverSeg||hoverSeg.di!==hit.di||hoverSeg.si!==hit.si||hoverIdx!==-1){
+        hoverSeg={di:hit.di,si:hit.si};hoverIdx=-1;draw();
+      }
+      tip.innerHTML=segTipHtml(hit.d,hit.sg);
+      placeTip(px,py,rect);
+      return;
+    }
+    if(hoverSeg){hoverSeg=null;draw();}
+
+    // 2) Курсор над графиком — ближайшая точка по X
+    const frac=(mx-L.PL)/L.PW;
     if(frac<0||frac>1){hideTip();return;}
-    const idx=Math.round(frac*(N-1));
-    if(idx<0||idx>=N){hideTip();return;}
+    const idx=Math.round(frac*(L.N-1));
+    if(idx<0||idx>=L.N){hideTip();return;}
     if(hoverIdx!==idx){hoverIdx=idx;draw();}
     const T=data.temp[idx],H=data.hum[idx],ts=data.times[idx];
     const tStr=T!==null&&!isNaN(T)?T.toFixed(1)+' °C':'—';
     const hStr=H!==null&&!isNaN(H)?H.toFixed(1)+' %':'—';
-    
+
     const d=new Date(ts*1000);
     const dateStr=p2(d.getDate())+'.'+p2(d.getMonth()+1)+'.'+d.getFullYear();
     const timeStr=p2(d.getHours())+':'+p2(d.getMinutes())+((data.step||60)<60?':'+p2(d.getSeconds()):'');
-    
-    tip.innerHTML='<b>'+dateStr+' '+timeStr+'</b><br>🌡 '+tStr+'<br>💧 '+hStr;
-    // Позиционируем tooltip рядом с курсором, не выходя за края
-    const bw=tip.offsetWidth||110,bh=tip.offsetHeight||60;
-    const cw=rect.width,ch=rect.height;
-    // #tip позиционируется относительно .chart-box, поэтому добавляем смещение canvas внутри него
-    let tx=px+14,ty=py-bh-8;
-    if(tx+bw>cw)tx=px-bw-14;
-    if(ty<0)ty=py+14;
-    tx+=cv.offsetLeft;ty+=cv.offsetTop;
-    tip.style.left=tx+'px';tip.style.top=ty+'px';
-    tip.style.display='block';
+
+    // Какие устройства были включены в интервале этой точки и сколько времени
+    let devHtml='';
+    const we=ts+(data.step||60);
+    (data.devs||[]).forEach(dv=>{
+      let ov=0;
+      dv.segs.forEach(sg=>{ov+=Math.max(0,Math.min(sg.e,we)-Math.max(sg.s,ts));});
+      if(ov>0)devHtml+='<br><span style="color:'+dv.color+'">●</span> '+escHtml(dv.name)+' — включено '+fmtDur(ov);
+    });
+
+    tip.innerHTML='<b>'+dateStr+' '+timeStr+'</b><br>🌡 '+tStr+'<br>💧 '+hStr+devHtml;
+    placeTip(px,py,rect);
   });
   cv.addEventListener('mouseleave',hideTip);
 
-  // c = {step, last, temp[], hum[]}: время i-й точки восстанавливаем от последней, окна идут строго с шагом step
-  window._chartUpdate=function(c){
+  // c = {step, last, temp[], hum[], devs[]}: время i-й точки восстанавливаем от последней, окна идут строго с шагом step.
+  // now — текущее время устройства: конец отрезка у устройства, которое включено до сих пор
+  window._chartUpdate=function(c,now){
     const n=(c.temp||[]).length,times=new Array(n);
     for(let i=0;i<n;i++)times[i]=c.last-(n-1-i)*c.step;
-    data={step:c.step,times:times,temp:c.temp||[],hum:c.hum||[]};
+    const devs=(c.devs||[]).map(d=>({
+      id:d.id,name:String(d.name),color:/^#[0-9a-f]{6}$/i.test(d.color)?d.color:'#22c55e',
+      segs:(d.seg||[]).map(s=>({s:s[0],e:s[1]===0?Math.max(now,s[0]):s[1],open:s[1]===0}))
+    })).filter(d=>d.segs.length);
+    data={step:c.step,times:times,temp:c.temp||[],hum:c.hum||[],devs:devs};
+    hoverSeg=null;   // индексы отрезков могли сместиться — подсветка пересчитается при следующем движении мыши
     draw();
   };
   window.addEventListener('resize',resize);
@@ -479,12 +601,17 @@ function poll() {
       }
 
       const c = d.chart;
-      window._chartUpdate(c);
-      const n = c.temp.length;
-      document.getElementById('chartTtl').textContent = n > 0
-        ? 'Температура и влажность — последние ' + fmtDur(n * c.step) + ' · ' + n + ' точ. (среднее за ' + fmtDur(c.step) + ')'
-        : 'Температура и влажность — среднее за ' + fmtDur(c.step);
-      pollMs = Math.min(60000, Math.max(5000, c.step * 1000));
+      if (c && Array.isArray(c.temp)) {
+        // Ошибка отрисовки графика не должна выглядеть как потеря связи с устройством
+        try {
+          window._chartUpdate(c, d.unixSec);
+          const n = c.temp.length;
+          document.getElementById('chartTtl').textContent = n > 0
+            ? 'Температура и влажность — последние ' + fmtDur(n * c.step) + ' · ' + n + ' точ. (среднее за ' + fmtDur(c.step) + ')'
+            : 'Температура и влажность — среднее за ' + fmtDur(c.step);
+        } catch (e) { console.error('chart', e); }
+        pollMs = Math.min(60000, Math.max(5000, c.step * 1000));
+      }
       scheduleNextPoll(pollMs);
     })
     .catch(() => {
@@ -627,6 +754,30 @@ input:focus,select:focus{border-color:#7dd3fc}
 select option{background:#1e293b}
 .modal-foot{display:flex;gap:8px;margin-top:18px;justify-content:flex-end}
 .empty{color:#475569;font-size:.9rem;padding:20px 10px}
+
+/* Устройства: цвет, триггеры */
+.cdot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:8px;vertical-align:-1px;border:1px solid #ffffff33}
+.acts{display:flex;gap:6px;flex-wrap:wrap}
+.trg-cell{font-size:.8rem;color:#94a3b8;line-height:1.5}
+.modal-wide{width:620px;max-height:92vh;overflow-y:auto}
+.color-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+input[type=color]{width:46px;height:34px;padding:2px;background:#0f172a;border:1px solid #334155;border-radius:7px;cursor:pointer}
+.swatches{display:flex;gap:6px;flex-wrap:wrap}
+.sw{width:22px;height:22px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0}
+.sw:hover{border-color:#e2e8f0}
+.trg-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:18px;border-top:1px solid #334155;padding-top:14px}
+.trg-head h4{color:#7dd3fc;font-size:.9rem}
+.trg-head .hint{margin-top:0}
+.trg-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:8px;margin-top:8px}
+.trg-row select,.trg-row input[type=number],.trg-row input[type=time]{width:auto;padding:5px 8px;font-size:.85rem}
+.trg-row input[type=number]{width:88px}
+input[type=time]{background:#0f172a;border:1px solid #334155;border-radius:7px;color:#e2e8f0;outline:none;color-scheme:dark}
+.t-unit{font-size:.85rem;color:#94a3b8}
+.days{display:flex;gap:4px;flex-wrap:wrap}
+.day{padding:3px 7px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#94a3b8;font-size:.75rem;cursor:pointer}
+.day.on{background:#2563eb;border-color:#2563eb;color:#fff}
+.trg-del{margin-left:auto}
+button:disabled{opacity:.5;cursor:not-allowed}
 </style>
 </head>
 <body>
@@ -647,7 +798,7 @@ select option{background:#1e293b}
 <!-- Вкладка: Устройства -->
 <div id="tab-devices" class="tab-content active">
   <table id="tbl">
-    <thead><tr><th>Название</th><th>GPIO</th><th>Статус</th><th>Действия</th></tr></thead>
+    <thead><tr><th>Название</th><th>GPIO</th><th>Статус</th><th>Триггеры</th><th>Действия</th></tr></thead>
     <tbody id="tbody"></tbody>
   </table>
 </div>
@@ -921,21 +1072,40 @@ select option{background:#1e293b}
 
 <!-- Модалка добавления/редактирования -->
 <div class="overlay" id="modal">
-  <div class="modal">
+  <div class="modal modal-wide">
     <h3 id="mTitle">Добавить устройство</h3>
     <input type="hidden" id="mId" value="-1">
-    <label>Название</label>
+    <label for="mName">Название</label>
     <input type="text" id="mName" maxlength="31" placeholder="Реле 1">
-    <label>GPIO пин</label>
-    <input type="number" id="mPin" min="0" max="21" placeholder="5">
-    <label>Состояние</label>
-    <select id="mState">
-      <option value="0">Выкл</option>
-      <option value="1">Вкл</option>
-    </select>
+    <div class="sett-row" style="margin-top:12px">
+      <div><label for="mPin">GPIO пин</label><input type="number" id="mPin" min="0" max="21" placeholder="5"></div>
+      <div id="mStateWrap">
+        <label for="mState">Начальное состояние</label>
+        <select id="mState">
+          <option value="0">Выкл</option>
+          <option value="1">Вкл</option>
+        </select>
+      </div>
+    </div>
+    <label for="mColor" style="margin-top:12px">Цвет линии устройства на графике</label>
+    <div class="color-row">
+      <input type="color" id="mColor" value="#22c55e">
+      <div class="swatches" id="mSwatches"></div>
+    </div>
+    <div class="trg-head">
+      <h4>Триггеры</h4>
+      <span class="hint" id="mTime"></span>
+    </div>
+    <div id="mTrg"></div>
+    <div style="margin-top:10px"><button type="button" class="btn btn-sec btn-sm" id="mAddTrg" onclick="addTrg()">+ Добавить триггер</button></div>
+    <div class="hint" style="margin-top:8px">
+      Триггер по температуре или влажности срабатывает в момент, когда условие становится выполненным, — ручное
+      переключение не перебивается на каждом замере. Повторно он сработает, когда значение отойдёт от порога
+      (на 0.5 °C или 2 %) и затем снова его достигнет. При сбое датчика реле остаются в текущем состоянии.
+    </div>
     <div class="modal-foot">
       <button class="btn btn-sec" onclick="closeModal()">Отмена</button>
-      <button class="btn btn-pri" onclick="saveDevice()">Сохранить</button>
+      <button class="btn btn-pri" id="mSave" onclick="saveDevice()">Сохранить</button>
     </div>
     <div id="mErr" style="color:#ef4444;font-size:.8rem;margin-top:8px"></div>
   </div>
@@ -943,49 +1113,151 @@ select option{background:#1e293b}
 
 <script>
 let devices=[];
+let devInfo={time:'',tz:0,maxTrig:8};
+const PALETTE=['#22c55e','#a855f7','#f43f5e','#eab308','#14b8a6','#ec4899','#84cc16','#818cf8'];
+const DAY_NAMES=['Вс','Пн','Вт','Ср','Чт','Пт','Сб'];   // индекс = tm_wday устройства (0 — воскресенье)
+const DAY_ORDER=[1,2,3,4,5,6,0];                          // порядок кнопок в форме: Пн … Вс
 
 function load(){
-  fetch('/api/devices').then(r=>r.json()).then(d=>{devices=d;render();})
-    .catch(()=>{});
+  return fetch('/api/devices').then(r=>{
+    if(r.status===403){location.href='/login';return null;}
+    return r.ok?r.json():null;       // 503 (устройство занято) — оставляем прежний список
+  }).then(j=>{
+    if(!j)return;
+    devInfo={time:j.time||'',tz:j.tz||0,maxTrig:j.maxTrig||8};
+    devices=j.devices||[];
+    render();
+  }).catch(()=>{});
+}
+
+// ── Текстовое описание триггера ───────────────────────────
+function hhmm(v){return String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0');}
+function daysText(m){
+  if(m===127)return 'каждый день';
+  if(m===62)return 'по будням';
+  if(m===65)return 'по выходным';
+  return DAY_ORDER.filter(d=>m&(1<<d)).map(d=>DAY_NAMES[d]).join(', ');
+}
+function trigText(t){
+  const act=t.a?'Включить':'Выключить';
+  if(t.k===3)return act+' в '+hhmm(t.v)+', '+daysText(t.d);
+  return act+', когда '+(t.k===1?'температура':'влажность')+(t.c?' ≥ ':' ≤ ')+(t.v/10).toFixed(1)+(t.k===1?' °C':' %');
+}
+function tzText(sec){
+  const sign=sec<0?'-':'+',a=Math.abs(sec),h=Math.floor(a/3600),m=Math.floor(a%3600/60);
+  return 'UTC'+sign+h+(m?':'+String(m).padStart(2,'0'):'');
 }
 
 function render(){
   const tb=document.getElementById('tbody');
   if(!devices.length){
-    tb.innerHTML='<tr><td colspan="4" class="empty">Устройств пока нет. Нажмите «+ Добавить».</td></tr>';
+    tb.innerHTML='<tr><td colspan="5" class="empty">Устройств пока нет. Нажмите «+ Добавить».</td></tr>';
     return;
   }
   tb.innerHTML=devices.map(d=>`
     <tr>
-      <td>${esc(d.name)}</td>
+      <td><span class="cdot" style="background:${esc(d.color)}"></span>${esc(d.name)}</td>
       <td>GPIO ${d.pin}</td>
       <td><span class="badge ${d.state?'badge-on':'badge-off'}">${d.state?'Вкл':'Выкл'}</span></td>
-      <td style="display:flex;gap:6px;flex-wrap:wrap">
+      <td class="trg-cell">${d.trg&&d.trg.length?d.trg.map(t=>esc(trigText(t))).join('<br>'):'—'}</td>
+      <td><div class="acts">
         <button class="btn btn-sec btn-sm" onclick="toggleDev(${d.id})">${d.state?'Выключить':'Включить'}</button>
         <button class="btn btn-sec btn-sm" onclick="editDev(${d.id})">Изменить</button>
         <button class="btn btn-dan btn-sm" onclick="deleteDev(${d.id})">Удалить</button>
-      </td>
+      </div></td>
     </tr>`).join('');
 }
 
-function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+// ── Редактор триггеров в модалке ──────────────────────────
+// Источник истины — сами поля формы (readTrg); при добавлении, удалении и смене типа строки перерисовываются из прочитанного.
+function defTrg(k,a){
+  if(k===1)return {k:1,a:a,c:1,v:250,d:0};      // температура ≥ 25.0
+  if(k===2)return {k:2,a:a,c:0,v:400,d:0};      // влажность ≤ 40.0
+  return {k:3,a:a,c:0,v:480,d:127};             // 08:00 каждый день
+}
+function trgRowHtml(t,i){
+  const sel=(v,cur)=>v===cur?' selected':'';
+  let h='<div class="trg-row" data-i="'+i+'">'
+    +'<select class="t-act" aria-label="Действие"><option value="1"'+sel(1,t.a)+'>Включить</option><option value="0"'+sel(0,t.a)+'>Выключить</option></select>'
+    +'<select class="t-kind" aria-label="Тип условия" onchange="trgKind('+i+',this.value)">'
+    +'<option value="1"'+sel(1,t.k)+'>при температуре</option><option value="2"'+sel(2,t.k)+'>при влажности</option><option value="3"'+sel(3,t.k)+'>по времени</option></select>';
+  if(t.k===3){
+    const tv=(t.v>=0&&t.v<=1439)?hhmm(t.v):'';
+    h+='<input type="time" class="t-time" value="'+tv+'" aria-label="Время">'
+      +'<div class="days">'+DAY_ORDER.map(d=>'<button type="button" class="day'+((t.d&(1<<d))?' on':'')+'" data-d="'+d+'" onclick="this.classList.toggle(\'on\')">'+DAY_NAMES[d]+'</button>').join('')+'</div>';
+  }else{
+    const val=isNaN(t.v)?'':(t.v/10).toFixed(1);
+    h+='<select class="t-cmp" aria-label="Условие"><option value="0"'+sel(0,t.c)+'>≤ упала до</option><option value="1"'+sel(1,t.c)+'>≥ поднялась до</option></select>'
+      +'<input type="number" class="t-val" step="0.1" value="'+val+'" aria-label="Порог">'
+      +'<span class="t-unit">'+(t.k===1?'°C':'%')+'</span>';
+  }
+  return h+'<button type="button" class="btn btn-dan btn-sm trg-del" onclick="delTrg('+i+')" aria-label="Удалить триггер">×</button></div>';
+}
+function renderTrg(list){
+  document.getElementById('mTrg').innerHTML=list.length?list.map(trgRowHtml).join(''):'<div class="hint" style="margin-top:8px">Триггеров нет — устройство управляется только вручную.</div>';
+  document.getElementById('mAddTrg').disabled=list.length>=devInfo.maxTrig;
+}
+function readTrg(){
+  return Array.from(document.querySelectorAll('#mTrg .trg-row')).map(r=>{
+    const k=parseInt(r.querySelector('.t-kind').value,10),a=parseInt(r.querySelector('.t-act').value,10);
+    if(k===3){
+      const m=/^(\d{1,2}):(\d{2})$/.exec(r.querySelector('.t-time').value);
+      let d=0;r.querySelectorAll('.day.on').forEach(el=>{d|=1<<parseInt(el.dataset.d,10);});
+      return {k:3,a:a,c:0,v:m?parseInt(m[1],10)*60+parseInt(m[2],10):NaN,d:d};
+    }
+    const raw=parseFloat(r.querySelector('.t-val').value);
+    return {k:k,a:a,c:parseInt(r.querySelector('.t-cmp').value,10),v:isNaN(raw)?NaN:Math.round(raw*10),d:0};
+  });
+}
+function addTrg(){
+  const l=readTrg();
+  if(l.length>=devInfo.maxTrig)return;
+  l.push(defTrg(l.length&&l[l.length-1].k===1?2:1,1));
+  renderTrg(l);
+}
+function delTrg(i){const l=readTrg();l.splice(i,1);renderTrg(l);}
+function trgKind(i,k){const l=readTrg();l[i]=defTrg(parseInt(k,10),l[i].a);renderTrg(l);}
+function validateTrg(l){
+  for(let i=0;i<l.length;i++){
+    const t=l[i],n='Триггер '+(i+1)+': ';
+    if(isNaN(t.v))return n+(t.k===3?'укажите время':'укажите число');
+    if(t.k===1&&(t.v<-400||t.v>800))return n+'температура от -40 до 80 °C';
+    if(t.k===2&&(t.v<0||t.v>1000))return n+'влажность от 0 до 100 %';
+    if(t.k===3&&t.d===0)return n+'выберите хотя бы один день недели';
+  }
+  return null;
+}
 
 function openModal(id){
   document.getElementById('mErr').textContent='';
-  if(id==null){
+  document.getElementById('mSave').disabled=false;
+  const isNew=(id==null);
+  document.getElementById('mStateWrap').style.display=isNew?'':'none';   // у существующего устройства состояние меняет кнопка в списке
+  let list=[];
+  if(isNew){
     document.getElementById('mTitle').textContent='Добавить устройство';
     document.getElementById('mId').value='-1';
     document.getElementById('mName').value='';
     document.getElementById('mPin').value='';
     document.getElementById('mState').value='0';
+    const used=devices.map(d=>d.color.toLowerCase());
+    document.getElementById('mColor').value=PALETTE.find(c=>!used.includes(c))||PALETTE[devices.length%PALETTE.length];
   } else {
     const d=devices.find(x=>x.id===id);if(!d)return;
     document.getElementById('mTitle').textContent='Изменить устройство';
     document.getElementById('mId').value=d.id;
     document.getElementById('mName').value=d.name;
     document.getElementById('mPin').value=d.pin;
-    document.getElementById('mState').value=d.state?'1':'0';
+    document.getElementById('mColor').value=d.color;
+    list=(d.trg||[]).map(t=>({k:t.k,a:t.a,c:t.c,v:t.v,d:t.d}));
   }
+  document.getElementById('mSwatches').innerHTML=PALETTE.map(c=>'<button type="button" class="sw" style="background:'+c+'" title="'+c+'" onclick="document.getElementById(\'mColor\').value=\''+c+'\'"></button>').join('');
+  document.getElementById('mTime').textContent=devInfo.time
+    ?'Время срабатывания — по часам устройства: сейчас '+devInfo.time+' ('+tzText(devInfo.tz)+')'
+    :'Часы устройства ещё не синхронизированы — триггеры по времени не сработают';
+  renderTrg(list);
   document.getElementById('modal').classList.add('open');
   setTimeout(()=>document.getElementById('mName').focus(),50);
 }
@@ -993,35 +1265,59 @@ function closeModal(){document.getElementById('modal').classList.remove('open');
 
 function editDev(id){openModal(id);}
 
+// POST с обработкой истёкшей сессии; возвращает разобранный JSON
+function postForm(url,body){
+  return fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body}).then(r=>{
+    if(r.status===403){location.href='/login';throw new Error('Сессия истекла, войдите заново');}
+    return r.json();
+  });
+}
+
 function saveDevice(){
-  const id=parseInt(document.getElementById('mId').value);
+  const err=document.getElementById('mErr');
+  const id=parseInt(document.getElementById('mId').value,10);
   const name=document.getElementById('mName').value.trim();
-  const pin=parseInt(document.getElementById('mPin').value);
-  const state=document.getElementById('mState').value==='1';
-  if(!name){document.getElementById('mErr').textContent='Введите название';return;}
-  if(isNaN(pin)||pin<0||pin>21){document.getElementById('mErr').textContent='GPIO должен быть 0–21';return;}
-  const body=`id=${id}&name=${encodeURIComponent(name)}&pin=${pin}&state=${state?1:0}`;
-  fetch('/api/device/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body})
-    .then(r=>r.json()).then(d=>{
-      if(d.ok){closeModal();load();}
-      else document.getElementById('mErr').textContent=d.err||'Ошибка';
-    }).catch(()=>document.getElementById('mErr').textContent='Ошибка соединения');
+  const pinStr=document.getElementById('mPin').value.trim();
+  const pin=parseInt(pinStr,10);
+  const color=document.getElementById('mColor').value;
+  err.textContent='';
+  if(!name){err.textContent='Введите название';return;}
+  if(new TextEncoder().encode(name).length>31){err.textContent='Название слишком длинное: максимум 31 байт (русская буква занимает 2 байта)';return;}
+  if(!/^\d{1,2}$/.test(pinStr)||pin<0||pin>21){err.textContent='GPIO должен быть числом 0–21';return;}
+  if(!/^#[0-9a-fA-F]{6}$/.test(color)){err.textContent='Выберите цвет линии устройства';return;}
+  const list=readTrg();
+  const terr=validateTrg(list);
+  if(terr){err.textContent=terr;return;}
+
+  const p=new URLSearchParams({id:id,name:name,pin:pin,color:color.slice(1),
+    trg:list.map(t=>[t.k,t.a,t.k===3?0:t.c,t.v,t.k===3?t.d:0].join(',')).join(';')});
+  if(id<0)p.set('state',document.getElementById('mState').value);
+  const btn=document.getElementById('mSave');
+  btn.disabled=true;   // защита от двойного клика: иначе создались бы два устройства
+  postForm('/api/device/save',p.toString()).then(d=>{
+    if(d.ok){closeModal();load();}
+    else{err.textContent=d.err||'Ошибка';btn.disabled=false;}
+  }).catch(e=>{err.textContent=e.message||'Ошибка соединения';btn.disabled=false;});
 }
 
 function deleteDev(id){
-  if(!confirm('Удалить устройство?'))return;
-  fetch('/api/device/delete',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'id='+id})
-    .then(r=>r.json()).then(d=>{if(d.ok)load();})
-    .catch(()=>{});
+  const d=devices.find(x=>x.id===id);
+  if(!confirm('Удалить устройство'+(d?' «'+d.name+'»':'')+'? Выход GPIO будет выключен.'))return;
+  postForm('/api/device/delete','id='+id).then(r=>{if(!r.ok)alert(r.err||'Не удалось удалить');load();}).catch(()=>{});
 }
 
 function toggleDev(id){
-  fetch('/api/device/toggle',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'id='+id})
-    .then(r=>r.json()).then(d=>{if(d.ok)load();})
-    .catch(()=>{});
+  postForm('/api/device/toggle','id='+id).then(r=>{if(!r.ok)alert(r.err||'Не удалось переключить');load();}).catch(()=>{});
 }
 
 document.getElementById('modal').addEventListener('click',function(e){if(e.target===this)closeModal();});
+
+// Состояние устройств меняют и триггеры — обновляем список, пока открыта вкладка и не редактируется устройство
+setInterval(()=>{
+  if(document.hidden||document.getElementById('modal').classList.contains('open'))return;
+  if(!document.getElementById('tab-devices').classList.contains('active'))return;
+  load();
+},5000);
 
 function loadConfig() {
   const currentSize = localStorage.getItem('fontSize') || '16';
