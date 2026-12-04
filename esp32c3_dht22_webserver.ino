@@ -39,6 +39,35 @@
 #include "notify.h"
 #include "triggers.h"
 
+// ── Типы данных: должны стоять выше любой функции/макроса-функции, иначе автопрототипы Arduino их не увидят ──
+#define MAX_DEVICES     16
+#define DEV_NAME_LEN    32
+
+// Хранится в NVS как есть (ключ "devN"). Размер и порядок полей менять нельзя —
+// иначе устройства, сохранённые прежней прошивкой, перестанут читаться.
+struct Device {
+  char     name[DEV_NAME_LEN];
+  uint8_t  pin;
+  bool     state;   // true = Вкл
+  bool     used;    // true = слот занят
+};
+
+// Расширение устройства (ключ "exN"): цвет на графике и триггеры. Лежит отдельно от Device,
+// чтобы устройства без этой записи читались и получали цвет по умолчанию и пустой список триггеров.
+#define DEV_EXT_VER 1
+struct DeviceExt {
+  uint8_t ver;
+  uint8_t color[3];            // R, G, B линии устройства на графике
+  uint8_t nTrig;
+  uint8_t _pad;
+  Trigger trig[MAX_TRIGGERS];
+};
+
+// Типы вынесены выше первой функции: автогенерируемые прототипы Arduino вставляются перед ней
+struct DevChange { Device snap; uint8_t idx; const char* why; };
+struct BfEntry { uint32_t ip; uint32_t lastFail; uint32_t lockUntil; uint8_t fails; };
+
+
 // TLS-рукопожатие уведомлений выполняется в loop() — стандартных 8 КБ стека может не хватить
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
@@ -135,7 +164,7 @@ static char serialInputBuffer[129] = "";
 //    Количество точек и период между ними задаются в кабинете
 //    (хранятся в NVS). Здесь — лимиты и значения по умолчанию.
 // ════════════════════════════════════════════════════════
-#define HISTORY_MAX_POINTS  1000                // размер кольцевого буфера = максимум точек на графике
+#define HISTORY_MAX_POINTS  1400                // размер кольцевого буфера = максимум точек на графике
 #define HISTORY_MIN_POINTS  10
 #define HISTORY_DEF_POINTS  144                 // 24 ч при периоде 10 мин
 #define HIST_PERIOD_MIN_S   10UL                // минимальное время между точками, сек
@@ -147,37 +176,14 @@ static uint16_t          histPoints    = HISTORY_DEF_POINTS;   // сколько
 static volatile uint32_t histPeriodSec = HIST_PERIOD_DEF_S;    // время между точками, сек
 static volatile bool     histResetReq  = false;                // период изменён — loop() очистит историю
 
+// ════════════════════════════════════════════════════════
+//  ▸ УСТРОЙСТВА (хранятся в NVS через Preferences)
+// ════════════════════════════════════════════════════════
 // Интервал опроса датчика: не реже 2 замеров на одно окно, но не чаще DHT_READ_MS
 static inline unsigned long dhtReadIntervalMs() {
   unsigned long half = (unsigned long)histPeriodSec * 500UL;
   return half < DHT_READ_MS ? half : DHT_READ_MS;
 }
-
-// ════════════════════════════════════════════════════════
-//  ▸ УСТРОЙСТВА (хранятся в NVS через Preferences)
-// ════════════════════════════════════════════════════════
-#define MAX_DEVICES     16
-#define DEV_NAME_LEN    32
-
-// Хранится в NVS как есть (ключ "devN"). Размер и порядок полей менять нельзя —
-// иначе устройства, сохранённые прежней прошивкой, перестанут читаться.
-struct Device {
-  char     name[DEV_NAME_LEN];
-  uint8_t  pin;
-  bool     state;   // true = Вкл
-  bool     used;    // true = слот занят
-};
-
-// Расширение устройства (ключ "exN"): цвет на графике и триггеры. Лежит отдельно от Device,
-// чтобы устройства без этой записи читались и получали цвет по умолчанию и пустой список триггеров.
-#define DEV_EXT_VER 1
-struct DeviceExt {
-  uint8_t ver;
-  uint8_t color[3];            // R, G, B линии устройства на графике
-  uint8_t nTrig;
-  uint8_t _pad;
-  Trigger trig[MAX_TRIGGERS];
-};
 
 static Device    devices[MAX_DEVICES];
 static DeviceExt devExt[MAX_DEVICES];
@@ -610,7 +616,6 @@ static void devStampOnSince() {
 }
 
 // Результат прохода движка: что поменялось (чтобы сохранить в NVS и записать в Serial уже без мьютекса)
-struct DevChange { Device snap; uint8_t idx; const char* why; };
 
 static void flushDevChanges(const DevChange* ch, int n) {
   for (int k = 0; k < n; k++) {
@@ -849,7 +854,7 @@ static char jsonBuf[JSON_BUF_SIZE];
 } while(0)
 
 // Число с одним знаком после запятой (или null для NAN) без printf с плавающей точкой:
-// на ESP32-C3 нет FPU, а точек в ответе до 2000 — так заметно быстрее.
+// на ESP32-C3 нет FPU, а чисел в ответе до 2800 (2 × HISTORY_MAX_POINTS) — так заметно быстрее.
 static void appendTenths(char*& p, char* end, float v) {
   if (end - p < 16) { p = end; return; }
   if (isnan(v)) { memcpy(p, "null", 4); p += 4; return; }
@@ -1226,6 +1231,99 @@ static bool copyParam(AsyncWebServerRequest* req, const char* name, char* dst, s
 }
 
 // ════════════════════════════════════════════════════════
+//  ▸ ЗАЩИТА ОТ ПЕРЕБОРА ПАРОЛЕЙ (вход в кабинет и ключ внешнего API)
+//    Неудачные попытки считаются по IP-адресу клиента. После BF_FREE_TRIES подряд
+//    неверных паролей адрес блокируется на 30 с; каждая следующая ошибка удваивает срок
+//    (до 15 мин). Во время блокировки пароль не проверяется вообще — даже верный.
+//    Дополнительно общий предохранитель от перебора с разных адресов: BF_GLOBAL_MAX
+//    ошибок за минуту — и вход закрывается для всех до конца этой минуты.
+//    Все обработчики выполняются в одной задаче async_tcp, поэтому мьютекс не нужен.
+// ════════════════════════════════════════════════════════
+#define BF_FREE_TRIES    5          // столько неверных попыток подряд — и включается блокировка
+#define BF_BASE_LOCK_S   30UL       // первая блокировка, сек (дальше ×2 за каждую ошибку)
+#define BF_MAX_LOCK_S    900UL      // максимум блокировки — 15 мин
+#define BF_FORGET_S      1800UL     // без ошибок столько секунд — счётчик адреса обнуляется (больше BF_MAX_LOCK_S, иначе отсидевший блокировку получал бы свежие попытки)
+#define BF_TABLE_SIZE    8          // сколько адресов отслеживаем одновременно
+#define BF_GLOBAL_MAX    15         // общий предел ошибок за окно (все адреса вместе)
+#define BF_GLOBAL_WIN_S  60UL       // окно общего предела, сек
+
+static BfEntry  bfTable[BF_TABLE_SIZE];     // ip == 0 — строка свободна
+static uint32_t bfGlobalStart = 0, bfGlobalUntil = 0;
+static uint16_t bfGlobalCount = 0;
+
+static inline uint32_t bfNow() { return (uint32_t)(esp_timer_get_time() / 1000000LL); }   // сек с запуска, без переполнения
+
+static uint32_t bfClientIp(AsyncWebServerRequest* req) {
+  uint32_t ip = (uint32_t)IPAddress(req->client()->remoteIP());   // работает и с uint32_t, и с IPAddress в разных версиях AsyncTCP
+  return ip ? ip : 1;
+}
+
+static BfEntry* bfFind(uint32_t ip, bool create) {
+  BfEntry* oldest = &bfTable[0];
+  for (int i = 0; i < BF_TABLE_SIZE; i++) {
+    if (bfTable[i].ip == ip) return &bfTable[i];
+    if (bfTable[i].ip == 0) { oldest = &bfTable[i]; oldest->lastFail = 0; }
+    else if (oldest->ip != 0 && bfTable[i].lastFail < oldest->lastFail) oldest = &bfTable[i];
+  }
+  if (!create) return nullptr;
+  memset(oldest, 0, sizeof(BfEntry));   // свободная строка или самая давняя запись
+  oldest->ip = ip;
+  return oldest;
+}
+
+// Сколько секунд клиенту ещё ждать (0 — пробовать можно)
+static uint32_t bfRetryAfter(uint32_t ip) {
+  const uint32_t now = bfNow();
+  uint32_t wait = (bfGlobalUntil > now) ? bfGlobalUntil - now : 0;
+  BfEntry* e = bfFind(ip, false);
+  if (e) {
+    if (e->lockUntil > now) { uint32_t w = e->lockUntil - now; if (w > wait) wait = w; }
+    else if (now - e->lastFail > BF_FORGET_S) memset(e, 0, sizeof(BfEntry));   // давно не ошибался — забываем
+  }
+  return wait;
+}
+
+static void bfFail(uint32_t ip) {
+  const uint32_t now = bfNow();
+  BfEntry* e = bfFind(ip, true);
+  if (e->fails && now - e->lastFail > BF_FORGET_S) e->fails = 0;
+  if (e->fails < 255) e->fails++;
+  e->lastFail = now;
+  if (e->fails >= BF_FREE_TRIES) {
+    uint32_t lock = BF_BASE_LOCK_S;
+    for (int i = BF_FREE_TRIES; i < e->fails && lock < BF_MAX_LOCK_S; i++) lock *= 2;
+    if (lock > BF_MAX_LOCK_S) lock = BF_MAX_LOCK_S;
+    e->lockUntil = now + lock;
+    Serial.printf("[Security] Подбор пароля? %u.%u.%u.%u: ошибок подряд %u, блокировка %lu с\n",
+                  (unsigned)(ip & 0xFF), (unsigned)((ip >> 8) & 0xFF), (unsigned)((ip >> 16) & 0xFF), (unsigned)(ip >> 24),
+                  (unsigned)e->fails, (unsigned long)lock);
+  }
+  // Общий предохранитель
+  if (now - bfGlobalStart > BF_GLOBAL_WIN_S) { bfGlobalStart = now; bfGlobalCount = 0; }
+  if (++bfGlobalCount >= BF_GLOBAL_MAX && bfGlobalUntil <= now) {
+    bfGlobalUntil = bfGlobalStart + BF_GLOBAL_WIN_S;
+    Serial.printf("[Security] Слишком много неверных паролей за минуту (%u), вход закрыт до конца окна\n", (unsigned)bfGlobalCount);
+  }
+}
+
+static void bfSuccess(uint32_t ip) {
+  BfEntry* e = bfFind(ip, false);
+  if (e) memset(e, 0, sizeof(BfEntry));
+}
+
+// Ответ 429; forApi — формат для внешнего API, иначе формат страницы входа ({"ok":false,"wait":N})
+static void bfReject(AsyncWebServerRequest* req, uint32_t wait, bool forApi) {
+  char body[80];
+  if (forApi) snprintf(body, sizeof(body), "{\"error\":\"too many attempts\",\"retryAfter\":%lu}", (unsigned long)wait);
+  else        snprintf(body, sizeof(body), "{\"ok\":false,\"wait\":%lu}", (unsigned long)wait);
+  AsyncWebServerResponse* resp = req->beginResponse(429, "application/json", body);
+  char ra[12];
+  snprintf(ra, sizeof(ra), "%lu", (unsigned long)wait);
+  resp->addHeader("Retry-After", ra);
+  req->send(resp);
+}
+
+// ════════════════════════════════════════════════════════
 //  ▸ ВНЕШНИЙ API (/api/sensor) — включается и защищается паролем в кабинете
 //    Работает независимо от сессии кабинета (cookie не нужен).
 // ════════════════════════════════════════════════════════
@@ -1255,8 +1353,14 @@ static bool checkApiAccess(AsyncWebServerRequest* req) {
   }
   if (apiPassword[0] == 0) return true;   // пароль не задан — API открыт
 
-  bool ok = false;
+  // Защита от перебора: заблокированному адресу ключ не проверяется
+  const uint32_t ip = bfClientIp(req);
+  const uint32_t wait = bfRetryAfter(ip);
+  if (wait) { bfReject(req, wait, true); return false; }
+
+  bool ok = false, keyGiven = false;   // keyGiven — ключ передан (запрос без ключа за попытку не считается)
   if (req->hasHeader("X-API-Key")) {
+    keyGiven = true;
     String v = req->header("X-API-Key");
     v.trim();
     ok = apiKeyEquals(v.c_str(), apiPassword);
@@ -1264,12 +1368,18 @@ static bool checkApiAccess(AsyncWebServerRequest* req) {
   if (!ok && req->hasHeader("Authorization")) {
     String a = req->header("Authorization");
     a.trim();
-    if (a.startsWith("Bearer ")) ok = apiKeyEquals(a.c_str() + 7, apiPassword);
+    if (a.startsWith("Bearer ")) { keyGiven = true; ok = apiKeyEquals(a.c_str() + 7, apiPassword); }
   }
   if (!ok && req->hasParam("key")) {
+    keyGiven = true;
     ok = apiKeyEquals(req->getParam("key")->value().c_str(), apiPassword);
   }
-  if (ok) return true;
+  if (ok) { bfSuccess(ip); return true; }
+  if (keyGiven) {
+    bfFail(ip);
+    const uint32_t w2 = bfRetryAfter(ip);   // эта ошибка могла включить блокировку
+    if (w2) { bfReject(req, w2, true); return false; }
+  }
 
   AsyncWebServerResponse* resp = req->beginResponse(401, "application/json", "{\"error\":\"unauthorized\"}");
   resp->addHeader("WWW-Authenticate", "Bearer");
@@ -1419,9 +1529,13 @@ void setup() {
   // POST /api/login — проверка пароля
   server.on("/api/login", HTTP_POST, [](AsyncWebServerRequest* req) {
     blinkTx();
+    const uint32_t ip = bfClientIp(req);
+    uint32_t wait = bfRetryAfter(ip);
+    if (wait) { bfReject(req, wait, false); return; }   // идёт блокировка: пароль не проверяем
     if (req->hasParam("pw", true)) {
       const String& pw = req->getParam("pw", true)->value();
-      if (pw == adminPassword) {
+      if (apiKeyEquals(pw.c_str(), adminPassword)) {   // сравнение без раннего выхода
+        bfSuccess(ip);
         generateToken();
         AsyncWebServerResponse* resp = req->beginResponse(200, "application/json", "{\"ok\":true}");
         char cookie[112];
@@ -1431,6 +1545,9 @@ void setup() {
         return;
       }
     }
+    bfFail(ip);
+    wait = bfRetryAfter(ip);   // эта ошибка могла включить блокировку
+    if (wait) { bfReject(req, wait, false); return; }
     req->send(200, "application/json", "{\"ok\":false}");
   });
 

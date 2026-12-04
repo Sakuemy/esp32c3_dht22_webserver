@@ -678,6 +678,7 @@ function login(){
     body:'pw='+encodeURIComponent(document.getElementById('pw').value)})
   .then(r=>r.json()).then(d=>{
     if(d.ok)window.location.href='/admin';
+    else if(d.wait)document.getElementById('err').textContent='Слишком много попыток. Повторите через '+d.wait+' с';
     else document.getElementById('err').textContent='Неверный пароль';
   }).catch(()=>document.getElementById('err').textContent='Ошибка соединения');
 }
@@ -833,7 +834,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
       <h3>График температуры и влажности</h3>
       <div class="sett-group">
         <label for="setHistPoints">Количество точек на графике</label>
-        <input type="number" id="setHistPoints" min="10" max="1000" step="1" placeholder="144" oninput="updateHistHint()">
+        <input type="number" id="setHistPoints" min="10" max="1400" step="1" placeholder="144" oninput="updateHistHint()">
       </div>
       <div class="sett-group">
         <label for="setHistPeriod">Период замеров (время между точками)</label>
@@ -849,7 +850,7 @@ button:disabled{opacity:.5;cursor:not-allowed}
         </div>
         <div id="histHint" class="hint"></div>
       </div>
-      <div class="hint">Каждая точка — среднее по всем замерам датчика за период. Период: от 10 секунд до 24 часов, точек: от 10 до 1000. При смене периода накопленная история очищается; изменение числа точек историю не стирает. История хранится в ОЗУ и сбрасывается при перезагрузке.</div>
+      <div class="hint">Каждая точка — среднее по всем замерам датчика за период. Период: от 10 секунд до 24 часов, точек: от 10 до 1400. При смене периода накопленная история очищается; изменение числа точек историю не стирает. История хранится в ОЗУ и сбрасывается при перезагрузке.</div>
     </div>
 
     <!-- Категория Wi-Fi -->
@@ -1386,7 +1387,7 @@ function refreshApiUi() {
 
 // ── График: период и число точек ─────────────────────────
 let histLoaded = null;   // период, с которым открыта страница (чтобы предупредить о сбросе истории)
-let histLimits = { minP: 10, maxP: 1000, minS: 10, maxS: 86400 };
+let histLimits = { minP: 10, maxP: 1400, minS: 10, maxS: 86400 };
 
 function histPeriodSec() {
   return Math.round(parseFloat(document.getElementById('setHistPeriod').value) * parseInt(document.getElementById('setHistUnit').value, 10));
