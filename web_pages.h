@@ -1088,6 +1088,12 @@ button:disabled{opacity:.5;cursor:not-allowed}
         </select>
       </div>
     </div>
+    <label for="mLvl" style="margin-top:12px">Уровень на GPIO, при котором устройство включено</label>
+    <select id="mLvl">
+      <option value="0">Высокий (HIGH) — NPN, N-MOSFET, обычный модуль реле</option>
+      <option value="1">Низкий (LOW) — PNP, P-MOSFET, реле-модуль с инверсией</option>
+    </select>
+    <div class="hint">При смене уровня у существующего устройства его состояние «Вкл/Выкл» не меняется — инвертируется только сигнал на пине.</div>
     <label for="mColor" style="margin-top:12px">Цвет линии устройства на графике</label>
     <div class="color-row">
       <input type="color" id="mColor" value="#22c55e">
@@ -1158,7 +1164,7 @@ function render(){
   tb.innerHTML=devices.map(d=>`
     <tr>
       <td><span class="cdot" style="background:${esc(d.color)}"></span>${esc(d.name)}</td>
-      <td>GPIO ${d.pin}</td>
+      <td>GPIO ${d.pin}<div class="hint">вкл = ${d.low?'LOW':'HIGH'}</div></td>
       <td><span class="badge ${d.state?'badge-on':'badge-off'}">${d.state?'Вкл':'Выкл'}</span></td>
       <td class="trg-cell">${d.trg&&d.trg.length?d.trg.map(t=>esc(trigText(t))).join('<br>'):'—'}</td>
       <td><div class="acts">
@@ -1243,6 +1249,7 @@ function openModal(id){
     document.getElementById('mName').value='';
     document.getElementById('mPin').value='';
     document.getElementById('mState').value='0';
+    document.getElementById('mLvl').value='0';
     const used=devices.map(d=>d.color.toLowerCase());
     document.getElementById('mColor').value=PALETTE.find(c=>!used.includes(c))||PALETTE[devices.length%PALETTE.length];
   } else {
@@ -1251,6 +1258,7 @@ function openModal(id){
     document.getElementById('mId').value=d.id;
     document.getElementById('mName').value=d.name;
     document.getElementById('mPin').value=d.pin;
+    document.getElementById('mLvl').value=d.low?'1':'0';
     document.getElementById('mColor').value=d.color;
     list=(d.trg||[]).map(t=>({k:t.k,a:t.a,c:t.c,v:t.v,d:t.d}));
   }
@@ -1290,7 +1298,7 @@ function saveDevice(){
   const terr=validateTrg(list);
   if(terr){err.textContent=terr;return;}
 
-  const p=new URLSearchParams({id:id,name:name,pin:pin,color:color.slice(1),
+  const p=new URLSearchParams({id:id,name:name,pin:pin,low:document.getElementById('mLvl').value,color:color.slice(1),
     trg:list.map(t=>[t.k,t.a,t.k===3?0:t.c,t.v,t.k===3?t.d:0].join(',')).join(';')});
   if(id<0)p.set('state',document.getElementById('mState').value);
   const btn=document.getElementById('mSave');

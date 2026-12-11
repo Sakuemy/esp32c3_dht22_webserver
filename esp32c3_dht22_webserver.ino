@@ -55,11 +55,12 @@ struct Device {
 // Расширение устройства (ключ "exN"): цвет на графике и триггеры. Лежит отдельно от Device,
 // чтобы устройства без этой записи читались и получали цвет по умолчанию и пустой список триггеров.
 #define DEV_EXT_VER 1
+#define DEVF_ACTIVE_LOW 0x01   // устройство включается НИЗКИМ уровнем на GPIO (PNP, P-MOSFET, реле-модули с инверсной логикой)
 struct DeviceExt {
   uint8_t ver;
   uint8_t color[3];            // R, G, B линии устройства на графике
   uint8_t nTrig;
-  uint8_t _pad;
+  uint8_t flags;               // DEVF_*; раньше был байтом-заполнителем (всегда 0) — у ранее сохранённых устройств это «включение высоким уровнем»
   Trigger trig[MAX_TRIGGERS];
 };
 
@@ -218,16 +219,23 @@ static bool isPinReserved(uint8_t p) {
 }
 static inline bool devPinUsable(uint8_t p) { return p <= 21 && !isPinReserved(p); }
 
-// Сначала уровень, потом режим OUTPUT — иначе у включённого реле на миг появляется LOW
-static void setPinOutput(uint8_t pin, bool on) {
-  digitalWrite(pin, on ? HIGH : LOW);
+// Физический уровень на GPIO для логического состояния устройства.
+// Обычное устройство: Вкл = HIGH. Устройство с флагом «низкий уровень»: Вкл = LOW.
+static inline bool devActiveLow(int i) { return (devExt[i].flags & DEVF_ACTIVE_LOW) != 0; }
+static inline uint8_t devLevel(int i, bool on) { return (on != devActiveLow(i)) ? HIGH : LOW; }
+
+// Сначала уровень, потом режим OUTPUT — иначе у включённого реле на миг появляется неверный уровень
+static void setPinOutput(uint8_t pin, uint8_t level) {
+  digitalWrite(pin, level);
   pinMode(pin, OUTPUT);
-  digitalWrite(pin, on ? HIGH : LOW);
+  digitalWrite(pin, level);
 }
-static void releasePin(uint8_t pin) {
+// Освобождение пина: сначала уровень «выключено», затем вход. Для устройства с включением по LOW
+// вход подтягивается к питанию, иначе «плавающая» линия могла бы случайно включить нагрузку.
+static void releasePin(uint8_t pin, bool wasActiveLow) {
   if (!devPinUsable(pin)) return;
-  digitalWrite(pin, LOW);
-  pinMode(pin, INPUT);
+  digitalWrite(pin, wasActiveLow ? HIGH : LOW);
+  pinMode(pin, wasActiveLow ? INPUT_PULLUP : INPUT);
 }
 
 // Допустимое сетевое имя: 1–31 символ, a-z, 0-9 и дефис, дефис не в начале/конце (RFC 1123)
@@ -258,16 +266,14 @@ void loadDevices() {
     devices[i].name[DEV_NAME_LEN - 1] = 0;
     if (!devices[i].used) continue;
 
-    // Восстанавливаем физическое состояние пина с валидацией его номера
-    if (devPinUsable(devices[i].pin)) setPinOutput(devices[i].pin, devices[i].state);
-
-    // Цвет и триггеры; битая или отсутствующая запись — значения по умолчанию
+    // Цвет, уровень включения и триггеры; битая или отсутствующая запись — значения по умолчанию
     snprintf(key, sizeof(key), "ex%d", i);
     if (prefs.isKey(key) && prefs.getBytesLength(key) == sizeof(DeviceExt)) {
       DeviceExt tmp;
       prefs.getBytes(key, &tmp, sizeof(DeviceExt));
       if (tmp.ver == DEV_EXT_VER) {
         memcpy(devExt[i].color, tmp.color, 3);
+        devExt[i].flags = tmp.flags & DEVF_ACTIVE_LOW;
         int n = 0;
         for (int k = 0; k < tmp.nTrig && k < MAX_TRIGGERS; k++) {
           if (!trigValidate(tmp.trig[k])) devExt[i].trig[n++] = tmp.trig[k];
@@ -275,6 +281,9 @@ void loadDevices() {
         devExt[i].nTrig = (uint8_t)n;
       }
     }
+
+    // Восстанавливаем физическое состояние пина (с учётом уровня включения) с валидацией его номера
+    if (devPinUsable(devices[i].pin)) setPinOutput(devices[i].pin, devLevel(i, devices[i].state));
   }
   prefs.end();
 }
@@ -594,7 +603,7 @@ static bool devApplyState_locked(int i, bool on) {
   Device& d = devices[i];
   if (!d.used || d.state == on) return false;
   d.state = on;
-  if (devPinUsable(d.pin)) digitalWrite(d.pin, on ? HIGH : LOW);
+  if (devPinUsable(d.pin)) digitalWrite(d.pin, devLevel(i, on));
   const uint32_t t = nowUnix();
   if (on) {
     devOnSince[i] = t;                      // 0 — время ещё не синхронизировано, отметим позже (devStampOnSince)
@@ -1010,11 +1019,12 @@ static const char* buildApiJson() {
 
 // ════════════════════════════════════════════════════════
 //  ▸ JSON /api/devices
-//    {"time":"HH:MM","tz":<сек>,"maxTrig":8,"devices":[{id,name,pin,state,color,trg:[{k,a,c,v,d}]}]}
+//    {"time":"HH:MM","tz":<сек>,"maxTrig":8,"devices":[{id,name,pin,state,low,color,trg:[{k,a,c,v,d}]}]}
+//    low — true, если устройство включается низким уровнем на GPIO
 //    k — тип (1 темп., 2 влажн., 3 время), a — действие (1 вкл), c — сравнение (1 «>=»),
 //    v — порог в десятых долях или минута суток, d — маска дней недели (бит 0 = воскресенье)
 // ════════════════════════════════════════════════════════
-#define DEV_JSON_SIZE (160 + MAX_DEVICES * (DEV_NAME_LEN * 6 + 96 + MAX_TRIGGERS * 44))
+#define DEV_JSON_SIZE (160 + MAX_DEVICES * (DEV_NAME_LEN * 6 + 112 + MAX_TRIGGERS * 44))
 static char devJsonBuf[DEV_JSON_SIZE];
 
 // nullptr — не удалось взять мьютекс (отвечаем 503, страница оставит прежний список)
@@ -1044,8 +1054,9 @@ static const char* buildDevicesJson() {
     char safeName[DEV_NAME_LEN * 6 + 8];
     jsonEscape(safeName, sizeof(safeName), snapDev[i].name);
     const DeviceExt& e = snapExt[i];
-    APPEND_JSON("%s{\"id\":%d,\"name\":\"%s\",\"pin\":%d,\"state\":%s,\"color\":\"#%02x%02x%02x\",\"trg\":[",
+    APPEND_JSON("%s{\"id\":%d,\"name\":\"%s\",\"pin\":%d,\"state\":%s,\"low\":%s,\"color\":\"#%02x%02x%02x\",\"trg\":[",
                 first ? "" : ",", i, safeName, snapDev[i].pin, snapDev[i].state ? "true" : "false",
+                (e.flags & DEVF_ACTIVE_LOW) ? "true" : "false",
                 e.color[0], e.color[1], e.color[2]);
     for (int k = 0; k < e.nTrig && k < MAX_TRIGGERS; k++) {
       APPEND_JSON("%s{\"k\":%d,\"a\":%d,\"c\":%d,\"v\":%d,\"d\":%d}", k ? "," : "",
@@ -1622,6 +1633,16 @@ void setup() {
     }
     const bool wantOn = req->hasParam("state", true) && req->getParam("state", true)->value().toInt() != 0;
 
+    // Уровень включения: low=1 — устройство включается LOW, low=0 — HIGH. Не передан — у существующего не меняется, у нового HIGH
+    const bool haveLow = req->hasParam("low", true);
+    bool wantLow = false;
+    if (haveLow) {
+      String lv = req->getParam("low", true)->value();
+      lv.trim();
+      if (lv != "0" && lv != "1") { fail("Уровень включения: HIGH или LOW"); return; }
+      wantLow = (lv == "1");
+    }
+
     if (MUTEX_TAKE() != pdTRUE) { fail("Устройство занято, повторите попытку"); return; }
     const bool isNew = (id < 0);
     int slot = -1;
@@ -1653,12 +1674,16 @@ void setup() {
       devOnSince[slot] = 0;
       d.used = true;                         // state = false: включим ниже через общий путь, чтобы попало в журнал
     } else if (d.pin != (uint8_t)pin) {
-      releasePin(d.pin);                     // старый пин отпускаем (в LOW, затем вход)
+      releasePin(d.pin, devActiveLow(slot)); // старый пин отпускаем в «выключено» (по его прежнему уровню), затем вход
+    }
+    if (haveLow) {
+      if (wantLow) devExt[slot].flags |= DEVF_ACTIVE_LOW;
+      else         devExt[slot].flags &= (uint8_t)~DEVF_ACTIVE_LOW;
     }
     strncpy(d.name, nameStr.c_str(), DEV_NAME_LEN - 1);
     d.name[DEV_NAME_LEN - 1] = 0;
     d.pin = (uint8_t)pin;
-    setPinOutput(d.pin, d.state);
+    setPinOutput(d.pin, devLevel(slot, d.state));   // логическое состояние сохраняется, при смене уровня физический уровень инвертируется
     if (isNew && wantOn) devApplyState_locked(slot, true);
 
     if (haveColor) memcpy(devExt[slot].color, color, 3);
@@ -1698,7 +1723,7 @@ void setup() {
       req->send(200, "application/json", "{\"ok\":false,\"err\":\"not found\"}"); return;
     }
     devApplyState_locked(id, false);         // гасит пин и закрывает отрезок на графике
-    releasePin(devices[id].pin);
+    releasePin(devices[id].pin, devActiveLow(id));
     memset(&devices[id], 0, sizeof(Device));
     devDefaultExt(id, devExt[id]);
     for (int k = 0; k < MAX_TRIGGERS; k++) trState[id][k] = -1;
