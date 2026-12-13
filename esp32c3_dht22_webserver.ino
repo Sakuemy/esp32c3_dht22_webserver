@@ -1447,6 +1447,20 @@ static void apiSensorHandler(AsyncWebServerRequest* req, char what) {
 // ════════════════════════════════════════════════════════
 #include "web_pages.h"
 
+// Отдача больших HTML-страниц из флеша чанками. send_P() на длинных ответах (30–55 КБ) на связке
+// AsyncTCP/ESPAsyncWebServer + ядро ESP32 3.x может отдать страницу с повторами или оборвать её.
+static void sendPage(AsyncWebServerRequest* req, const char* page, size_t total) {
+  AsyncWebServerResponse* r = req->beginChunkedResponse("text/html; charset=utf-8",
+    [page, total](uint8_t* buf, size_t maxLen, size_t index) -> size_t {
+      if (index >= total) return 0;
+      size_t n = total - index;
+      if (n > maxLen) n = maxLen;
+      memcpy(buf, page + index, n);
+      return n;
+    });
+  req->send(r);
+}
+
 // "rrggbb" → три байта; false, если это не ровно 6 шестнадцатеричных цифр
 static bool parseHexColor(const char* s, uint8_t out[3]) {
   if (strlen(s) != 6) return false;
@@ -1513,7 +1527,7 @@ void setup() {
   // Главная
   server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
     blinkTx();
-    req->send_P(200, "text/html; charset=utf-8", HTML_MAIN);
+    sendPage(req, HTML_MAIN, sizeof(HTML_MAIN) - 1);
   });
 
   // Всё обновляемое на главной (показания, батарея, ОЗУ, аптайм, подпись платы, график) — одним запросом
@@ -1534,7 +1548,7 @@ void setup() {
   server.on("/login", HTTP_GET, [](AsyncWebServerRequest* req) {
     blinkTx();
     if (isAuthorized(req)) { req->redirect("/admin"); return; }
-    req->send_P(200, "text/html; charset=utf-8", HTML_LOGIN);
+    sendPage(req, HTML_LOGIN, sizeof(HTML_LOGIN) - 1);
   });
 
   // POST /api/login — проверка пароля
@@ -1576,7 +1590,7 @@ void setup() {
   server.on("/admin", HTTP_GET, [](AsyncWebServerRequest* req) {
     blinkTx();
     if (!isAuthorized(req)) { req->redirect("/login"); return; }
-    req->send_P(200, "text/html; charset=utf-8", HTML_ADMIN);
+    sendPage(req, HTML_ADMIN, sizeof(HTML_ADMIN) - 1);
   });
 
   // GET /api/devices — список устройств с цветом и триггерами (только авторизованным)
